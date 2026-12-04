@@ -1,0 +1,14 @@
+# Secrets & local runtime credentials
+Sync/.env
+Sync/.env.*
+!Sync/.env.example
+
+# Generated runtime state, local history, and snapshots
+Sync/state.json
+Sync/out/
+Sync/history/
+Sync/*.sqlite
+Sync/*.db
+Sync/*.gz
+Data/MarketSnapshot.lua
+Data/MarketSnapshot.lua.tmp

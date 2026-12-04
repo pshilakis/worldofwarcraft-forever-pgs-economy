@@ -1,0 +1,16 @@
+## Interface: 16001
+## Title: |cff00ccffPGS|r Economy
+## Notes: Independent Net Worth tracker, Vendor-vs-AH appraisal engine, and expandable economy terminal sharing PGS.UIKit.
+## Author: PGS
+## Version: 0.1.0
+## Dependencies: PGS
+## OptionalDeps: TradeSkillMaster, Auctionator
+## SavedVariables: PGS_EconomyDB
+
+Config.lua
+Core.lua
+Data\MarketSnapshot.lua
+Services\PriceService.lua
+Services\InventoryService.lua
+UI\TooltipAppraisal.lua
+UI\TerminalWindow.lua

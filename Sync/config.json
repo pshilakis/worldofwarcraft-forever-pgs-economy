@@ -1,0 +1,61 @@
+{
+  "schemaVersion": 1,
+  "github": {
+    "owner": "pshilakis",
+    "repo": "worldofwarcraft-forever-pgs-economy",
+    "releaseTag": "market-data"
+  },
+  "rulesetIds": {
+    "pvp": 1,
+    "normal": 2,
+    "rp": 3,
+    "hardcore": 4,
+    "rp-pvp": 15
+  },
+  "factionKeywords": {
+    "horde": ["horde"],
+    "alliance": ["alliance"],
+    "neutral": ["blackwater", "neutral"]
+  },
+  "rulesetKeywords": {
+    "pvp": ["pvp"],
+    "normal": ["normal", "pve"],
+    "rp": ["rp"],
+    "hardcore": ["hardcore", "hc"],
+    "rp-pvp": ["rppvp", "rp-pvp", "rp pvp"]
+  },
+  "defaultTargetId": "us-normal-horde",
+  "targets": [
+    {
+      "id": "us-normal-horde",
+      "region": "us",
+      "ruleset": "normal",
+      "faction": "horde",
+      "houseId": null,
+      "enabled": true
+    }
+  ],
+  "pricing": {
+    "marketTrimQuantityRatio": 0.15,
+    "minTrimUnits": 1,
+    "maxDepthTiers": 10,
+    "depthTopLiquidItems": 250,
+    "watchlistItemIDs": [],
+    "historyRetentionDays": 30,
+    "historicalLookbackDays": 14,
+    "candleIntervalHours": 8,
+    "maxCandlesPerItemInLua": 42
+  },
+  "localPull": {
+    "targetId": "us-normal-horde",
+    "requireWoWInstalled": true,
+    "pauseAfterInactiveDays": 7,
+    "wowFlavorDirRelative": "../../../..",
+    "wowExecutables": ["Wow.exe", "WowClassic.exe"],
+    "addonTocRelative": "../PGS_Economy.toc",
+    "outputLuaRelative": "../Data/MarketSnapshot.lua",
+    "stateFileRelative": "./state.json",
+    "taskName": "PGS_Economy_MarketPull",
+    "taskIntervalMinutes": 60
+  }
+}

@@ -1,0 +1,47 @@
+name: Sync WoW Forever Market Data
+
+on:
+  schedule:
+    # Run hourly at minute 15 UTC (24/7 candle & market depth collection)
+    - cron: "15 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Download prior rolling history (if present)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p Sync/history Sync/out
+          gh release download market-data --pattern "history-*.json.gz" --dir Sync/history || echo "No prior history release found; starting fresh."
+
+      - name: Fetch Blizzard Forever AH & build snapshots
+        env:
+          BNET_CLIENT_ID: ${{ secrets.BNET_CLIENT_ID }}
+          BNET_CLIENT_SECRET: ${{ secrets.BNET_CLIENT_SECRET }}
+        run: |
+          node Sync/sync.mjs --history-dir Sync/history --out-dir Sync/out
+
+      - name: Publish rolling market-data Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if ! gh release view market-data >/dev/null 2>&1; then
+            gh release create market-data \
+              --title "Market Data (Rolling)" \
+              --notes "Auto-updated hourly WoW Forever market snapshots and rolling OHLCV history."
+          fi
+          gh release upload market-data Sync/out/* --clobber
