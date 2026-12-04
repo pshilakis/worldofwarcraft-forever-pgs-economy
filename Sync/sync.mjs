@@ -158,6 +158,21 @@ export function resolveTargetHouse(houses, target, config) {
     return { id: Number(target.houseId), name: `House ${target.houseId}` };
   }
 
+  // WHY: Blizzard's WoW Forever API index labels all five Horde/Alliance/Blackwater ruleset houses
+  // identically ("Horde Auction House", etc.), so resolve via the explicit foreverHouseIds table first
+  // and verify the ID exists in Blizzard's live returned list before accepting it.
+  const mappedHouseId = config.foreverHouseIds?.[target.ruleset]?.[target.faction];
+  if (mappedHouseId !== null && mappedHouseId !== undefined) {
+    const verified = houses.find((h) => Number(h.id) === Number(mappedHouseId));
+    if (verified) {
+      return verified;
+    }
+    const summary = houses.map((h) => `${h.id}="${h.name}"`).join(", ");
+    throw new Error(
+      `Configured foreverHouseIds["${target.ruleset}"]["${target.faction}"] = ${mappedHouseId} was not found in Blizzard index: [${summary}].`
+    );
+  }
+
   const factionKws = config.factionKeywords?.[target.faction] || [target.faction];
   const factionMatches = houses.filter((h) => matchesAnyKeyword(h.name.toLowerCase(), factionKws));
 
@@ -567,14 +582,32 @@ export function runSelfTest() {
     { p: 2000, q: 2 },
   ]);
 
-  // 3. House matching logic (including rp vs rp-pvp disambiguation & generic fallback)
+  // 3. House matching logic (including Blizzard Forever's identical faction house names 110-125)
   const sampleHouses = [
-    { id: 110, name: "Alliance PvP Auction House" },
-    { id: 113, name: "Horde PvP Auction House" },
-    { id: 114, name: "Horde Normal Auction House" },
-    { id: 120, name: "Horde RP-PvP Auction House" },
+    { id: 110, name: "Alliance Auction House" },
+    { id: 111, name: "Alliance Auction House" },
+    { id: 112, name: "Alliance Auction House" },
+    { id: 113, name: "Horde Auction House" },
+    { id: 114, name: "Horde Auction House" },
+    { id: 115, name: "Horde Auction House" },
+    { id: 116, name: "Blackwater Auction House" },
+    { id: 117, name: "Blackwater Auction House" },
+    { id: 118, name: "Blackwater Auction House" },
+    { id: 119, name: "Alliance Auction House" },
+    { id: 120, name: "Horde Auction House" },
+    { id: 121, name: "Blackwater Auction House" },
+    { id: 123, name: "Alliance Auction House" },
+    { id: 124, name: "Horde Auction House" },
+    { id: 125, name: "Blackwater Auction House" },
   ];
   const sampleCfg = {
+    foreverHouseIds: {
+      pvp: { alliance: 110, horde: 113, neutral: 116 },
+      normal: { alliance: 111, horde: 114, neutral: 117 },
+      hardcore: { alliance: 112, horde: 115, neutral: 118 },
+      rp: { alliance: 119, horde: 120, neutral: 121 },
+      "rp-pvp": { alliance: 123, horde: 124, neutral: 125 },
+    },
     factionKeywords: { horde: ["horde"], alliance: ["alliance"] },
     rulesetKeywords: {
       pvp: ["pvp"],
@@ -586,6 +619,8 @@ export function runSelfTest() {
   };
   assert.equal(resolveTargetHouse(sampleHouses, { id: "us-normal-horde", region: "us", ruleset: "normal", faction: "horde" }, sampleCfg).id, 114);
   assert.equal(resolveTargetHouse(sampleHouses, { id: "us-pvp-horde", region: "us", ruleset: "pvp", faction: "horde" }, sampleCfg).id, 113);
+  assert.equal(resolveTargetHouse(sampleHouses, { id: "us-hardcore-alliance", region: "us", ruleset: "hardcore", faction: "alliance" }, sampleCfg).id, 112);
+  assert.equal(resolveTargetHouse(sampleHouses, { id: "us-rppvp-neutral", region: "us", ruleset: "rp-pvp", faction: "neutral" }, sampleCfg).id, 125);
 
   // 4. 8-hour OHLCV rollup, pruning >30d, and 14-day historical mean
   const t0 = 1700000000;

@@ -33,7 +33,17 @@ jobs:
           BNET_CLIENT_ID: ${{ secrets.BNET_CLIENT_ID }}
           BNET_CLIENT_SECRET: ${{ secrets.BNET_CLIENT_SECRET }}
         run: |
-          node Sync/sync.mjs --history-dir Sync/history --out-dir Sync/out
+          set +e
+          node Sync/sync.mjs --history-dir Sync/history --out-dir Sync/out 2>&1 | tee Sync/sync.log
+          STATUS=${PIPESTATUS[0]}
+          set -e
+          {
+            echo "### PGS_Economy Market Sync"
+            echo '```text'
+            cat Sync/sync.log || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$STATUS"
 
       - name: Publish rolling market-data Release
         env:
