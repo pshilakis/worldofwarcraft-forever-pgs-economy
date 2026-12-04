@@ -355,7 +355,7 @@ end
 -- ============================================================================
 function PriceService:GetItemMetadata(itemID, itemLink)
     local queryArg = Economy:SafeString(itemLink, nil) or Economy:SafeNumber(itemID, nil)
-    local name, link, quality, icon, vendorUnit, bindType
+    local name, link, quality, icon, vendorUnit, bindType, maxStack
     local cached = false
 
     if queryArg ~= nil then
@@ -363,12 +363,13 @@ function PriceService:GetItemMetadata(itemID, itemLink)
             and C_Item.GetItemInfo
             or GetItemInfo
         if type(getInfoFn) == "function" then
-            local okI, rName, rLink, rQual, _, _, _, _, _, _, rTex, rSell, _, _, rBind = pcall(getInfoFn, queryArg)
+            local okI, rName, rLink, rQual, _, _, _, _, rMaxStack, _, rTex, rSell, _, _, rBind = pcall(getInfoFn, queryArg)
             -- WHY: Guard every GetItemInfo return field with IsSecret before truthiness or numeric math in WoW 16001.
             if okI then
                 name = Economy:SafeString(rName, nil)
                 link = Economy:SafeString(rLink, nil)
                 quality = Economy:SafeNumber(rQual, nil)
+                maxStack = Economy:SafeNumber(rMaxStack, 1)
                 if not Economy:IsSecret(rTex) and rTex ~= nil then
                     icon = rTex
                 end
@@ -400,6 +401,7 @@ function PriceService:GetItemMetadata(itemID, itemLink)
         icon       = icon,
         vendorUnit = vendorUnit or Config.Valuation.DefaultVendorUnit,
         bindType   = bindType,
+        maxStack   = math.max(1, math.floor(maxStack or 1)),
         cached     = cached,
     }
 end
@@ -440,7 +442,9 @@ function PriceService:EvaluateItem(itemLink, itemID, stackCount, isBound, preloa
     local netAHTotal = nil
     local effectiveUnit = vendorUnit
     local effectiveTotal = vendorTotal
+    local unitDelta = 0
     local deltaOverVendor = 0
+    local maxStack = meta.maxStack or 1
 
     if bound then
         verdict = "SOULBOUND"
@@ -450,11 +454,19 @@ function PriceService:EvaluateItem(itemLink, itemID, stackCount, isBound, preloa
         local depositUnit = math.floor(vendorUnit * valCfg.EstimatedDepositMultiplier)
         netAHUnit = math.max(0, math.floor(refPriceUnit * (1 - valCfg.AHCutRate)) - depositUnit)
         netAHTotal = netAHUnit * count
-        deltaOverVendor = (netAHUnit - vendorUnit) * count
+        unitDelta = netAHUnit - vendorUnit
+        deltaOverVendor = unitDelta * count
+        local fullStackDelta = unitDelta * maxStack
 
         local minProfit = Economy:GetMinAuctionProfitCopper()
         if deltaOverVendor >= minProfit then
             verdict = "AUCTION"
+            effectiveUnit = netAHUnit
+            effectiveTotal = netAHTotal
+        elseif maxStack > 1 and unitDelta > 0 and fullStackDelta >= minProfit then
+            -- WHY: Stackable commodities (cloth, herbs, dust) hovered at x1 can net less than MinAuctionProfitCopper
+            -- individually while clearing the profit threshold easily when banked/sold as a stack; classify as STACK instead of VENDOR.
+            verdict = "STACK"
             effectiveUnit = netAHUnit
             effectiveTotal = netAHTotal
         else
@@ -470,6 +482,7 @@ function PriceService:EvaluateItem(itemLink, itemID, stackCount, isBound, preloa
         icon            = meta.icon,
         cached          = meta.cached,
         count           = count,
+        maxStack        = maxStack,
         isBound         = bound,
         isPoorQuality   = isPoorQuality,
         vendorUnit      = vendorUnit,
@@ -480,6 +493,7 @@ function PriceService:EvaluateItem(itemLink, itemID, stackCount, isBound, preloa
         netAHTotal      = netAHTotal,
         effectiveUnit   = effectiveUnit,
         effectiveTotal  = effectiveTotal,
+        unitDelta       = unitDelta,
         deltaOverVendor = deltaOverVendor,
         verdict         = verdict,
         sourceName      = rawPrice and rawPrice.sourceName or nil,

@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -18,8 +19,19 @@ function escapeXml(str) {
     .replace(/"/g, "&quot;");
 }
 
-function buildTaskXml({ nodeExe, pullScript, workingDir, intervalMinutes }) {
+function resolveCurrentWindowsUser() {
+  const userName = process.env.USERNAME || os.userInfo().username;
+  const domain = process.env.USERDOMAIN;
+  if (domain && userName && domain.toUpperCase() !== userName.toUpperCase()) {
+    return `${domain}\\${userName}`;
+  }
+  return userName;
+}
+
+function buildTaskXml({ nodeExe, pullScript, workingDir, intervalMinutes, userId }) {
   const startBoundary = new Date(Date.now() + 60000).toISOString().replace(/\.\d{3}Z$/, "Z");
+  // WHY: LogonType S4U runs node.exe in a non-interactive background session with zero console popups
+  // or taskbar flash, whereas InteractiveToken briefly opens a black terminal window every hour.
   return `<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
@@ -37,7 +49,8 @@ function buildTaskXml({ nodeExe, pullScript, workingDir, intervalMinutes }) {
   </Triggers>
   <Principals>
     <Principal id="Author">
-      <LogonType>InteractiveToken</LogonType>
+      <UserId>${escapeXml(userId)}</UserId>
+      <LogonType>S4U</LogonType>
       <RunLevel>LeastPrivilege</RunLevel>
     </Principal>
   </Principals>
@@ -73,11 +86,13 @@ function installTask(config) {
   const intervalMinutes = Math.max(15, Math.floor(Number(lp.taskIntervalMinutes ?? 60)));
   const pullScript = path.join(__dirname, "pull.mjs");
 
+  const userId = resolveCurrentWindowsUser();
   const xml = buildTaskXml({
     nodeExe: process.execPath,
     pullScript,
     workingDir: __dirname,
     intervalMinutes,
+    userId,
   });
 
   const tmpXml = path.join(__dirname, "task.tmp.xml");
@@ -86,7 +101,12 @@ function installTask(config) {
     execFileSync("schtasks.exe", ["/Create", "/TN", taskName, "/XML", tmpXml, "/F"], {
       stdio: "inherit",
     });
-    console.log(`Installed scheduled task "${taskName}" (every ${intervalMinutes}m, runs missed sync on wake).`);
+    console.log(`Installed invisible background task "${taskName}" for ${userId} (S4U, every ${intervalMinutes}m, zero popups).`);
+  } catch (err) {
+    console.error("");
+    console.error('[PGS_Economy schedule] Windows requires Administrator permission once to register invisible background (S4U) mode.');
+    console.error('Please right-click Sync\\Install-Schedule.cmd and select "Run as administrator".');
+    process.exitCode = 1;
   } finally {
     if (fs.existsSync(tmpXml)) {
       fs.unlinkSync(tmpXml);

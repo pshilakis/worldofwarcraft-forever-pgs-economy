@@ -312,14 +312,23 @@ local function CreateAuditRow(parent, rowWidth, rowHeight, index)
         local hover = Config.Colors.RowHoverBg
         uiKit:SetSolidColor(selfRow.bgTex, hover.r, hover.g, hover.b, hover.a)
         if selfRow.rowData and selfRow.rowData.itemLink and _G.GameTooltip then
+            if Economy.TooltipAppraisal and Economy.TooltipAppraisal.SetExplicitContext then
+                Economy.TooltipAppraisal:SetExplicitContext(_G.GameTooltip, selfRow.rowData.itemID, selfRow.rowData.count, false)
+            end
             _G.GameTooltip:SetOwner(selfRow, "ANCHOR_RIGHT")
             pcall(_G.GameTooltip.SetHyperlink, _G.GameTooltip, selfRow.rowData.itemLink)
             _G.GameTooltip:Show()
+            if Economy.TooltipAppraisal and Economy.TooltipAppraisal.RefreshTooltip then
+                Economy.TooltipAppraisal:RefreshTooltip(_G.GameTooltip)
+            end
         end
     end)
     row:SetScript("OnLeave", function(selfRow)
         local b = selfRow.baseBg
         uiKit:SetSolidColor(selfRow.bgTex, b.r, b.g, b.b, b.a)
+        if Economy.TooltipAppraisal and Economy.TooltipAppraisal.ClearExplicitContext and _G.GameTooltip then
+            Economy.TooltipAppraisal:ClearExplicitContext(_G.GameTooltip)
+        end
         if _G.GameTooltip and _G.GameTooltip:IsOwned(selfRow) then
             _G.GameTooltip:Hide()
         end
@@ -393,8 +402,8 @@ local function BuildNetWorthTab(container)
     tabState.bankSeg = CreateWealthSegment(barInner, Config.Colors.BankBar)
 
     local legendFS = CreateText(container, theme.FontPath, uiCfg.SmallFontSize, Config.Colors.TextMuted.r, Config.Colors.TextMuted.g, Config.Colors.TextMuted.b, "LEFT")
-    legendFS:SetPoint("TOPLEFT", barWrap, "BOTTOMLEFT", 2, -3)
-    legendFS:SetPoint("TOPRIGHT", barWrap, "BOTTOMRIGHT", -2, -3)
+    legendFS:SetPoint("TOPLEFT", barWrap, "BOTTOMLEFT", 2, -4)
+    legendFS:SetPoint("TOPRIGHT", barWrap, "BOTTOMRIGHT", -2, -4)
     legendFS:SetHeight(uiCfg.WealthLegendHeight)
     tabState.legendFS = legendFS
 
@@ -665,6 +674,7 @@ function TerminalWindow:RenderNetWorthRows(container)
 
     local verdictColors = {
         AUCTION    = Config.Colors.Auction,
+        STACK      = Config.Colors.StackKeep,
         VENDOR     = Config.Colors.Vendor,
         NO_AH_DATA = Config.Colors.NoData,
         SOULBOUND  = Config.Colors.Soulbound,
@@ -706,6 +716,9 @@ function TerminalWindow:RenderNetWorthRows(container)
 
             if data.verdict == "AUCTION" and (data.deltaOverVendor or 0) ~= 0 then
                 rowFrame.deltaFS:SetTextColor(Config.Colors.Auction.r, Config.Colors.Auction.g, Config.Colors.Auction.b, 1)
+                rowFrame.deltaFS:SetText(Economy:FormatSignedMoney(data.deltaOverVendor))
+            elseif data.verdict == "STACK" and (data.deltaOverVendor or 0) ~= 0 then
+                rowFrame.deltaFS:SetTextColor(Config.Colors.StackKeep.r, Config.Colors.StackKeep.g, Config.Colors.StackKeep.b, 1)
                 rowFrame.deltaFS:SetText(Economy:FormatSignedMoney(data.deltaOverVendor))
             elseif data.verdict == "VENDOR" and data.marketUnit and (data.deltaOverVendor or 0) < 0 then
                 rowFrame.deltaFS:SetTextColor(Config.Colors.TextMuted.r, Config.Colors.TextMuted.g, Config.Colors.TextMuted.b, 1)

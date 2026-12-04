@@ -111,6 +111,16 @@ local function BuildAppraisalText(eval)
         local hex = Economy:ColorToHex(colors.Auction)
         local deltaText = Economy:FormatSignedMoney(eval.deltaOverVendor)
         appraisalRight = string.format("%s[AUCTION]|r %s%s vs vendor|r", hex, hex, deltaText)
+    elseif eval.verdict == "STACK" then
+        appraisalColor = colors.StackKeep
+        local hex = Economy:ColorToHex(colors.StackKeep)
+        if count > 1 then
+            local deltaText = Economy:FormatSignedMoney(eval.deltaOverVendor)
+            appraisalRight = string.format("%s[STACK / AH]|r %s%s vs vendor|r", hex, hex, deltaText)
+        else
+            local unitDeltaText = Economy:FormatSignedMoney(eval.unitDelta)
+            appraisalRight = string.format("%s[STACK / AH]|r %s%s ea (x%d stack)|r", hex, hex, unitDeltaText, eval.maxStack or 1)
+        end
     elseif eval.verdict == "VENDOR" then
         appraisalColor = colors.Vendor
         local hex = Economy:ColorToHex(colors.Vendor)
@@ -178,9 +188,17 @@ local function AppendOrRefreshTooltip(tip)
     end
 
     local st = GetState(tip)
-    local ctx = st and st.bagContext or nil
-    local stackCount = ctx and ctx.count or 1
-    local isBound = ctx and ctx.isBound or nil
+    local linkItemID = tonumber(itemLink:match("item:(%d+)"))
+    local stackCount = 1
+    local isBound = nil
+
+    if st and st.explicitContext and st.explicitContext.itemID and st.explicitContext.itemID == linkItemID then
+        stackCount = st.explicitContext.count or 1
+        isBound = st.explicitContext.isBound
+    elseif st and st.bagContext then
+        stackCount = st.bagContext.count or 1
+        isBound = st.bagContext.isBound
+    end
 
     local eval = Economy.PriceService and Economy.PriceService:EvaluateItem(itemLink, nil, stackCount, isBound)
     if not eval or not eval.itemID then
@@ -283,6 +301,8 @@ local function HookTooltipLifecycle(tip)
         tip:HookScript("OnTooltipCleared", function(selfTip)
             local tst = GetState(selfTip)
             if tst then
+                -- WHY: GameTooltip:SetHyperlink fires OnTooltipCleared internally before building lines,
+                -- so explicitContext (set by TerminalWindow row OnEnter) must survive until OnHide or ClearExplicitContext.
                 tst.injected = false
                 tst.itemID = nil
                 tst.bagContext = nil
@@ -298,11 +318,39 @@ local function HookTooltipLifecycle(tip)
                 tst.injected = false
                 tst.itemID = nil
                 tst.bagContext = nil
+                tst.explicitContext = nil
                 tst.marketRightFS = nil
                 tst.appraisalRightFS = nil
             end
         end)
     end
+end
+
+function TooltipAppraisal:SetExplicitContext(tip, itemID, count, isBound)
+    if not tip then
+        return
+    end
+    local st = GetState(tip)
+    if st then
+        local safeID = Economy:SafeNumber(itemID, nil)
+        local safeCount = math.max(1, math.floor(Economy:SafeNumber(count, 1) or 1))
+        st.bagContext = nil
+        st.explicitContext = safeID and { itemID = safeID, count = safeCount, isBound = isBound } or nil
+    end
+end
+
+function TooltipAppraisal:ClearExplicitContext(tip)
+    if not tip then
+        return
+    end
+    local st = GetState(tip)
+    if st then
+        st.explicitContext = nil
+    end
+end
+
+function TooltipAppraisal:RefreshTooltip(tip)
+    AppendOrRefreshTooltip(tip)
 end
 
 function TooltipAppraisal:Init()

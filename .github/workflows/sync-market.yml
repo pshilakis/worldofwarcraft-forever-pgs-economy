@@ -2,8 +2,8 @@ name: Sync WoW Forever Market Data
 
 on:
   schedule:
-    # Run hourly at minute 15 UTC (24/7 candle & market depth collection)
-    - cron: "15 * * * *"
+    # WHY: Run at off-peak minute :12 UTC (avoiding congested :00/:15/:30/:45 marks) so hourly GitHub Actions runs fire reliably.
+    - cron: "12 * * * *"
   workflow_dispatch:
 
 permissions:

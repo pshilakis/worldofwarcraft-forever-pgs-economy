@@ -240,6 +240,23 @@ async function main() {
     : await downloadPublicReleaseAsset(github, assetName, prevState?.etag, opts.force);
 
   if (result.notModified) {
+    const nowIso = new Date().toISOString();
+    writeAtomic(
+      statePath,
+      JSON.stringify(
+        {
+          targetId,
+          assetName,
+          etag: prevState?.etag || result.etag || null,
+          lastPullIso: prevState?.lastPullIso || null,
+          lastCheckIso: nowIso,
+          lastStatus: "not_modified_304",
+          bytes: prevState?.bytes || null,
+        },
+        null,
+        2
+      )
+    );
     console.log(`Up to date (${assetName}, 304 Not Modified).`);
     return;
   }
@@ -249,6 +266,7 @@ async function main() {
   }
 
   writeAtomic(outLuaPath, result.text);
+  const nowIso = new Date().toISOString();
   writeAtomic(
     statePath,
     JSON.stringify(
@@ -256,7 +274,9 @@ async function main() {
         targetId,
         assetName,
         etag: result.etag,
-        lastPullIso: new Date().toISOString(),
+        lastPullIso: nowIso,
+        lastCheckIso: nowIso,
+        lastStatus: "updated",
         bytes: Buffer.byteLength(result.text, "utf8"),
       },
       null,

@@ -387,11 +387,12 @@ function InventoryService:BuildValuationSnapshot(opts)
 
                     -- Classify grey/poor vendorable items into actionable VENDOR clutter rather than UNPRICED.
                     local auditVerdict = eval.verdict
-                    if (isPoor or eval.verdict == "SOULBOUND") and eval.vendorTotal > 0 and eval.verdict ~= "AUCTION" then
+                    if (isPoor or eval.verdict == "SOULBOUND") and eval.vendorTotal > 0 and eval.verdict ~= "AUCTION" and eval.verdict ~= "STACK" then
                         auditVerdict = "VENDOR"
                     end
 
-                    if auditVerdict == "AUCTION" then
+                    local isAuctionable = (auditVerdict == "AUCTION" or auditVerdict == "STACK")
+                    if isAuctionable then
                         totals.auctionableValue = totals.auctionableValue + itemValue
                     elseif auditVerdict == "VENDOR" then
                         totals.vendorClutterValue = totals.vendorClutterValue + (eval.vendorTotal or 0)
@@ -399,7 +400,7 @@ function InventoryService:BuildValuationSnapshot(opts)
 
                     if MatchesLocationFilter(locKey, locationFilter) then
                         counts.all = counts.all + 1
-                        if auditVerdict == "AUCTION" then
+                        if isAuctionable then
                             counts.auction = counts.auction + 1
                         elseif auditVerdict == "VENDOR" then
                             counts.vendor = counts.vendor + 1
@@ -408,7 +409,7 @@ function InventoryService:BuildValuationSnapshot(opts)
                         end
 
                         local passVerdict = (verdictFilter == "all")
-                            or (verdictFilter == "auction" and auditVerdict == "AUCTION")
+                            or (verdictFilter == "auction" and isAuctionable)
                             or (verdictFilter == "vendor" and auditVerdict == "VENDOR")
                             or (verdictFilter == "unpriced" and auditVerdict == "NO_AH_DATA")
 
