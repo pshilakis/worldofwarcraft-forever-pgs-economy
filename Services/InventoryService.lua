@@ -550,3 +550,29 @@ function InventoryService:Init()
     self:UpdateGold(true)
     self:ScanBags(true)
 end
+
+function InventoryService:GetOwnedQuantity(itemID)
+    local safeID = Economy:SafeNumber(itemID, nil)
+    if not safeID or safeID <= 0 then
+        return 0
+    end
+    local _, rec = self:EnsureCurrentCharacterRecord()
+    local total = 0
+    local function SumContainer(tbl)
+        if type(tbl) ~= "table" then
+            return
+        end
+        for _, entry in pairs(tbl) do
+            -- WHY: Guard entry.itemID and entry.count with SafeNumber before numeric equality/addition in WoW 16001.
+            if type(entry) == "table" and Economy:SafeNumber(entry.itemID, nil) == safeID then
+                local c = Economy:SafeNumber(entry.count, 0) or 0
+                if c > 0 then
+                    total = total + c
+                end
+            end
+        end
+    end
+    SumContainer(rec.bags)
+    SumContainer(rec.bank)
+    return total
+end

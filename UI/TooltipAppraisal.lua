@@ -1,7 +1,7 @@
 -- ============================================================================
 -- PGS_Economy - UI/TooltipAppraisal.lua
--- Single Responsibility: Appends compact AH Market & Vendor-vs-AH Appraisal
--- verdict lines to item tooltips (GameTooltip & ItemRefTooltip) safely under
+-- Single Responsibility: Appends sectioned ECONOMY, WRIT TURN-IN, and
+-- Shift-only MARKET DETAILS appraisal blocks to item tooltips safely under
 -- WoW Forever 16001 Secret-Value and combat lockdown rules.
 -- ============================================================================
 
@@ -17,6 +17,8 @@ local TooltipAppraisal = {
 Economy.TooltipAppraisal = TooltipAppraisal
 
 local tipState = setmetatable({}, { __mode = "k" })
+local isModifierRefreshing = false
+local DIVIDER_KEYS = { "econDividerTex", "writDividerTex", "detailsDividerTex" }
 
 local function GetState(tip)
     if not tip then
@@ -31,14 +33,22 @@ local function GetState(tip)
 end
 
 local function IsAllowedTooltip(tip)
-    if not tip or Economy:IsForbiddenFrame(tip) then
+    -- WHY: TooltipDataProcessor callbacks in WoW 16001 can pass secret or forbidden tooltip handles in combat/instances;
+    -- check Economy:IsSecret(tip) BEFORE truthiness, type(), IsForbiddenFrame(), or tip:GetName().
+    if Economy:IsSecret(tip) then
+        return false
+    end
+    if not tip or (type(tip) ~= "table" and type(tip) ~= "userdata") or Economy:IsForbiddenFrame(tip) then
         return false
     end
     if type(tip.GetName) ~= "function" then
         return false
     end
     local okN, tipName = pcall(tip.GetName, tip)
-    local safeName = okN and Economy:SafeString(tipName, nil) or nil
+    local safeName = nil
+    if okN then
+        safeName = Economy:SafeString(tipName, nil)
+    end
     if not safeName then
         return false
     end
@@ -60,13 +70,15 @@ local function TooltipAlreadyHasAppraisal(tip)
     if safeLines > Config.Tooltip.MaxScanLines then
         safeLines = Config.Tooltip.MaxScanLines
     end
-    local targetLabel = Config.Tooltip.AppraisalLabel
+    local bestLabel = Config.Tooltip.BestOptionLabel
+    local econLabel = Config.Tooltip.EconomySectionLabel
+    local writLabel = Config.Tooltip.WritSectionLabel
     for i = 1, safeLines do
         local leftFS = _G[safeName .. "TextLeft" .. i]
         if leftFS and type(leftFS.GetText) == "function" then
             local okT, text = pcall(leftFS.GetText, leftFS)
             local safeText = okT and Economy:SafeString(text, nil) or nil
-            if safeText == targetLabel then
+            if safeText == bestLabel or safeText == econLabel or (writLabel and safeText == writLabel) then
                 return true
             end
         end
@@ -74,12 +86,12 @@ local function TooltipAlreadyHasAppraisal(tip)
     return false
 end
 
-local function StyleTooltipLineFont(fs)
+local function StyleTooltipLineFont(fs, fontSize)
     if not fs or type(fs.SetFont) ~= "function" then
         return
     end
     local theme = _G.PGS.Config.Theme
-    pcall(fs.SetFont, fs, theme.FontPath, Config.Tooltip.BodyFontSize, "")
+    pcall(fs.SetFont, fs, theme.FontPath, fontSize or Config.Tooltip.BodyFontSize, "")
     if fs.SetShadowOffset then
         pcall(fs.SetShadowOffset, fs, 1, -1)
     end
@@ -88,66 +100,384 @@ local function StyleTooltipLineFont(fs)
     end
 end
 
-local function BuildAppraisalText(eval)
+local function AppendSingleLineStyled(tip, safeTipName, text, r, g, b, fontSize)
+    tip:AddLine(text, r, g, b)
+    local okNum, numLines = pcall(tip.NumLines, tip)
+    -- WHY: Guard NumLines() with SafeNumber before indexing _G tooltip FontStrings in WoW 16001.
+    local safeIdx = okNum and Economy:SafeNumber(numLines, nil) or nil
+    if safeTipName and safeIdx then
+        local leftFS = _G[safeTipName .. "TextLeft" .. safeIdx]
+        StyleTooltipLineFont(leftFS, fontSize)
+        return leftFS
+    end
+    return nil
+end
+
+local function AppendDoubleLineStyled(tip, safeTipName, leftText, rightText, lr, lg, lb, rr, rg, rb, fontSize)
+    tip:AddDoubleLine(leftText, rightText, lr, lg, lb, rr, rg, rb)
+    local okNum, numLines = pcall(tip.NumLines, tip)
+    -- WHY: Guard NumLines() with SafeNumber before indexing _G tooltip FontStrings in WoW 16001.
+    local safeIdx = okNum and Economy:SafeNumber(numLines, nil) or nil
+    if safeTipName and safeIdx then
+        local leftFS = _G[safeTipName .. "TextLeft" .. safeIdx]
+        local rightFS = _G[safeTipName .. "TextRight" .. safeIdx]
+        StyleTooltipLineFont(leftFS, fontSize)
+        StyleTooltipLineFont(rightFS, fontSize)
+        return leftFS, rightFS
+    end
+    return nil, nil
+end
+
+local function EnsureDividerTexture(tip, st, key)
+    if not tip or not st or type(tip.CreateTexture) ~= "function" then
+        return nil
+    end
+    local tex = st[key]
+    if not tex then
+        tex = tip:CreateTexture(nil, "ARTWORK")
+        -- WHY: Store divider textures inside weak tipState[tip] and mark via UIKit:MarkOwned instead of writing keys onto Blizzard tooltip frames.
+        if _G.PGS and _G.PGS.UIKit and _G.PGS.UIKit.MarkOwned then
+            _G.PGS.UIKit:MarkOwned(tex)
+        else
+            tex.isPGS = true
+        end
+        st[key] = tex
+    end
+    local divColor = Config.Colors.DividerColor
+    if _G.PGS and _G.PGS.UIKit and _G.PGS.UIKit.SetSolidColor then
+        _G.PGS.UIKit:SetSolidColor(tex, divColor.r, divColor.g, divColor.b, divColor.a)
+    elseif tex.SetColorTexture then
+        tex:SetColorTexture(divColor.r, divColor.g, divColor.b, divColor.a)
+    end
+    local pxH = (_G.PGS and _G.PGS.UIKit and _G.PGS.UIKit.GetPixelSize)
+        and _G.PGS.UIKit:GetPixelSize(1, tip)
+        or 1
+    tex:SetHeight(pxH)
+    return tex
+end
+
+local function AppendSectionHeader(tip, safeTipName, st, dividerKey, titleText, r, g, b)
+    -- Add a compact double-space row so leftFS/rightFS give exact row Y and tooltip text-column X bounds.
+    local primary = Config.Colors.TextPrimary
+    local spacerLeftFS, spacerRightFS = AppendDoubleLineStyled(
+        tip, safeTipName,
+        " ", " ",
+        primary.r, primary.g, primary.b,
+        primary.r, primary.g, primary.b,
+        Config.Tooltip.SpacerFontSize
+    )
+    local tex = EnsureDividerTexture(tip, st, dividerKey)
+    if tex and spacerLeftFS and spacerRightFS then
+        local insetX = Config.Tooltip.DividerInsetX
+        tex:ClearAllPoints()
+        -- WHY: Anchor horizontally across Blizzard's spacerLeftFS..spacerRightFS row FontStrings so we never call tip:GetWidth()/GetTop() (which can return Secret numbers in 16001).
+        tex:SetPoint("LEFT", spacerLeftFS, "LEFT", insetX, 0)
+        tex:SetPoint("RIGHT", spacerRightFS, "RIGHT", -insetX, 0)
+        tex:Show()
+    elseif tex then
+        tex:ClearAllPoints()
+        tex:Hide()
+    end
+    return AppendSingleLineStyled(tip, safeTipName, titleText, r, g, b, Config.Tooltip.SectionFontSize)
+end
+
+local function FormatLatestScanText(eval)
+    local ts = eval and eval.updatedAt or nil
+    local sourceLabel = eval and Economy:SafeString(eval.sourceName, nil) or nil
+    local ps = Economy.PriceService
+    if not ts and ps and type(ps.GetLatestScanTimestamp) == "function" then
+        ts = ps:GetLatestScanTimestamp()
+    end
+    if (not sourceLabel or sourceLabel == "") and ps and type(ps.GetProviderStatus) == "function" then
+        local status = ps:GetProviderStatus()
+        if type(status) == "table" then
+            sourceLabel = Economy:SafeString(status.label, nil)
+        end
+    end
+    if not sourceLabel or sourceLabel == "" then
+        sourceLabel = Config.Tooltip.NoScanSourceText
+    end
+    local ageText = Economy:FormatRelativeAge(ts)
+    return string.format("%s (%s)", ageText, sourceLabel)
+end
+
+local function BuildAppraisalLines(eval, ownedTotal, shiftHeld)
+    local tipCfg = Config.Tooltip
     local colors = Config.Colors
     local count = eval.count or 1
 
-    local marketRight = nil
-    if eval.marketUnit and eval.marketUnit > 0 then
-        marketRight = Economy:FormatMoney(eval.marketUnit)
-        if count > 1 then
-            marketRight = marketRight .. " |cff9aa4b2(x" .. tostring(count) .. ":|r " .. Economy:FormatMoney(eval.marketUnit * count) .. "|cff9aa4b2)|r"
-        end
-        if eval.minBuyoutUnit and eval.minBuyoutUnit > 0 and eval.minBuyoutUnit ~= eval.marketUnit then
-            marketRight = marketRight .. "  |cff9aa4b2Min:|r " .. Economy:FormatMoney(eval.minBuyoutUnit)
-        end
+    if eval.verdict == "SOULBOUND" and (eval.vendorTotal or 0) <= 0 then
+        return nil
     end
 
-    local appraisalRight = nil
-    local appraisalColor = colors.NoData
+    local sep = tipCfg.SeparatorHex .. " / |r"
+    local showOwnedSummary = (count == 1) and (ownedTotal > 1)
+    local vendorLeft = tipCfg.VendorLabel
+    local auctionLeft = tipCfg.AuctionLabel
+    if count > 1 then
+        vendorLeft = string.format("Vendor (1 / x%d):", count)
+        auctionLeft = string.format("Auction (1 / x%d):", count)
+    elseif showOwnedSummary then
+        vendorLeft = string.format("Vendor (1 / %d owned):", ownedTotal)
+        auctionLeft = string.format("Auction (1 / %d owned):", ownedTotal)
+    end
 
+    local vendorUnit = eval.vendorUnit or 0
+    local vendorRight
+    if vendorUnit > 0 then
+        if count > 1 then
+            vendorRight = Economy:FormatMoney(vendorUnit) .. sep .. Economy:FormatMoney(eval.vendorTotal or (vendorUnit * count))
+        elseif showOwnedSummary then
+            vendorRight = Economy:FormatMoney(vendorUnit) .. sep .. Economy:FormatMoney(vendorUnit * ownedTotal)
+        else
+            vendorRight = Economy:FormatMoney(vendorUnit)
+        end
+    else
+        vendorRight = tipCfg.SeparatorHex .. tipCfg.NoVendorText .. "|r"
+    end
+
+    local auctionRight
+    if eval.verdict == "SOULBOUND" then
+        auctionRight = tipCfg.SeparatorHex .. tipCfg.SoulboundText .. "|r"
+    elseif eval.marketUnit and eval.marketUnit > 0 then
+        if count > 1 then
+            auctionRight = Economy:FormatMoney(eval.marketUnit) .. sep .. Economy:FormatMoney(eval.marketUnit * count)
+        elseif showOwnedSummary then
+            auctionRight = Economy:FormatMoney(eval.marketUnit) .. sep .. Economy:FormatMoney(eval.marketUnit * ownedTotal)
+        else
+            auctionRight = Economy:FormatMoney(eval.marketUnit)
+        end
+    else
+        auctionRight = tipCfg.SeparatorHex .. tipCfg.NoAuctionText .. "|r"
+    end
+
+    local bestRight
+    local bestColor = colors.NoData
     if eval.verdict == "AUCTION" then
-        appraisalColor = colors.Auction
+        bestColor = colors.Auction
         local hex = Economy:ColorToHex(colors.Auction)
-        local deltaText = Economy:FormatSignedMoney(eval.deltaOverVendor)
-        appraisalRight = string.format("%s[AUCTION]|r %s%s vs vendor|r", hex, hex, deltaText)
+        bestRight = string.format("%sAuction (+%s net)|r", hex, Economy:FormatMoney(eval.deltaOverVendor))
     elseif eval.verdict == "STACK" then
-        appraisalColor = colors.StackKeep
+        bestColor = colors.StackKeep
         local hex = Economy:ColorToHex(colors.StackKeep)
         if count > 1 then
-            local deltaText = Economy:FormatSignedMoney(eval.deltaOverVendor)
-            appraisalRight = string.format("%s[STACK / AH]|r %s%s vs vendor|r", hex, hex, deltaText)
+            bestRight = string.format("%sSave for AH (+%s net)|r", hex, Economy:FormatMoney(eval.deltaOverVendor))
         else
-            local unitDeltaText = Economy:FormatSignedMoney(eval.unitDelta)
-            appraisalRight = string.format("%s[STACK / AH]|r %s%s ea (x%d stack)|r", hex, hex, unitDeltaText, eval.maxStack or 1)
+            bestRight = string.format("%sSave for AH (+%s each)|r", hex, Economy:FormatMoney(eval.unitDelta))
         end
     elseif eval.verdict == "VENDOR" then
-        appraisalColor = colors.Vendor
+        bestColor = colors.Vendor
         local hex = Economy:ColorToHex(colors.Vendor)
-        local vendorText = eval.vendorTotal > 0 and (" (" .. Economy:FormatMoney(eval.vendorTotal) .. ")") or ""
-        appraisalRight = string.format("%s[VENDOR IT]|r%s", hex, vendorText)
-    elseif eval.verdict == "SOULBOUND" then
-        -- Skip noisy lines on unsellable soulbound/quest items with 0 vendor value.
-        if (eval.vendorTotal or 0) <= 0 then
-            return nil, nil, nil
+        if eval.marketUnit and eval.marketUnit > 0 then
+            local unitDelta = eval.unitDelta or 0
+            if unitDelta > 0 then
+                bestRight = string.format("%sVendor (AH only +%s)|r", hex, Economy:FormatMoney(eval.deltaOverVendor))
+            elseif unitDelta == 0 then
+                bestRight = string.format("%sVendor (breaks even)|r", hex)
+            else
+                bestRight = string.format("%sVendor (AH loses -%s)|r", hex, Economy:FormatMoney(math.abs(eval.deltaOverVendor or 0)))
+            end
+        else
+            bestRight = string.format("%sVendor (%s)|r", hex, Economy:FormatMoney(eval.vendorTotal or 0))
         end
-        appraisalColor = colors.Soulbound
+    elseif eval.verdict == "SOULBOUND" then
+        bestColor = colors.Soulbound
         local hex = Economy:ColorToHex(colors.Soulbound)
-        appraisalRight = string.format("%s[SOULBOUND]|r (%s)", hex, Economy:FormatMoney(eval.vendorTotal))
+        bestRight = string.format("%sVendor (%s)|r", hex, tipCfg.SoulboundText)
     else
         if eval.isPoorQuality and (eval.vendorTotal or 0) > 0 then
-            appraisalColor = colors.Vendor
+            bestColor = colors.Vendor
             local hex = Economy:ColorToHex(colors.Vendor)
-            appraisalRight = string.format("%s[VENDOR IT]|r (%s)", hex, Economy:FormatMoney(eval.vendorTotal))
+            bestRight = string.format("%sVendor (%s)|r", hex, Economy:FormatMoney(eval.vendorTotal))
         else
-            appraisalColor = colors.NoData
+            bestColor = colors.NoData
             local hex = Economy:ColorToHex(colors.NoData)
-            local vendorSuffix = (eval.vendorTotal or 0) > 0 and (" (Vendor: " .. Economy:FormatMoney(eval.vendorTotal) .. ")") or ""
-            appraisalRight = string.format("%s[NO AH DATA]|r%s", hex, vendorSuffix)
+            bestRight = string.format("%s%s|r", hex, tipCfg.NoAuctionText)
         end
     end
 
-    return marketRight, appraisalRight, appraisalColor
+    local minBuyoutRight = nil
+    local afterFeesRight = nil
+    local latestScanRight = nil
+    if shiftHeld then
+        if eval.verdict ~= "SOULBOUND" and eval.marketUnit and eval.marketUnit > 0 then
+            minBuyoutRight = Economy:FormatMoney(eval.minBuyoutUnit or eval.marketUnit)
+            if eval.netAHUnit then
+                afterFeesRight = Economy:FormatMoney(eval.netAHUnit)
+            end
+        end
+        latestScanRight = FormatLatestScanText(eval)
+    end
+
+    return {
+        vendorLeft      = vendorLeft,
+        vendorRight     = vendorRight,
+        auctionLeft     = auctionLeft,
+        auctionRight    = auctionRight,
+        minBuyoutRight  = minBuyoutRight,
+        afterFeesRight  = afterFeesRight,
+        latestScanRight = latestScanRight,
+        bestRight       = bestRight,
+        bestColor       = bestColor,
+    }
+end
+
+local function ResolveSeparatorHex()
+    local tipCfg = Config.Tooltip
+    local colors = Config.Colors
+    if type(tipCfg.SeparatorHex) == "string" then
+        return tipCfg.SeparatorHex
+    elseif type(colors.SeparatorHex) == "string" then
+        return colors.SeparatorHex
+    elseif type(colors.SeparatorHex) == "table" then
+        return Economy:ColorToHex(colors.SeparatorHex)
+    end
+    return Economy:ColorToHex(colors.TextMuted)
+end
+
+local function DetectWritTierFromTooltip(tip, safeTipName)
+    local writsCfg = Config.Writs
+    if not tip or not safeTipName or type(writsCfg) ~= "table" or type(writsCfg.RepByTier) ~= "table" then
+        return nil
+    end
+    if type(tip.NumLines) ~= "function" then
+        return nil
+    end
+    local okNum, numLines = pcall(tip.NumLines, tip)
+    -- WHY: Tooltip:NumLines() can return a Secret Value in 16001 combat/instances; guard BEFORE loop bounds.
+    local safeLines = okNum and Economy:SafeNumber(numLines, 0) or 0
+    local maxScan = math.min(5, safeLines, Config.Tooltip.MaxScanLines)
+    for i = 2, maxScan do
+        local leftFS = _G[safeTipName .. "TextLeft" .. i]
+        if leftFS and type(leftFS.GetText) == "function" then
+            local okT, text = pcall(leftFS.GetText, leftFS)
+            -- WHY: FontString:GetText() can return a Secret String in WoW 16001 combat/instances; guard with SafeString before trimming or table lookup.
+            local safeText = okT and Economy:SafeString(text, nil) or nil
+            if safeText then
+                local trimmed = safeText:match("^%s*(.-)%s*$")
+                if trimmed ~= "" then
+                    if writsCfg.RepByTier[trimmed] ~= nil then
+                        return trimmed
+                    end
+                    local stripped = trimmed:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", ""):match("^%s*(.-)%s*$")
+                    if stripped ~= "" and writsCfg.RepByTier[stripped] ~= nil then
+                        return stripped
+                    end
+                end
+            end
+        end
+    end
+    return nil
+end
+
+local function BuildWritLines(writEval, shiftHeld)
+    -- WHY: Guard writEval table with IsSecret before type() or field inspection in WoW 16001.
+    if Economy:IsSecret(writEval) or type(writEval) ~= "table" then
+        return nil
+    end
+
+    local tipCfg = Config.Tooltip
+    local writsCfg = Config.Writs
+    local colors = Config.Colors
+    local sepHex = ResolveSeparatorHex()
+    local sep = sepHex .. " / |r"
+
+    local targetName = Economy:SafeString(writEval.targetName, nil) or "?"
+    local qty = math.max(1, math.floor(Economy:SafeNumber(writEval.qty, 1) or 1))
+    local qtyKnown = (not Economy:IsSecret(writEval.qtyKnown)) and (writEval.qtyKnown == true) or false
+    local owned = math.max(0, math.floor(Economy:SafeNumber(writEval.ownedTurnIn, 0) or 0))
+
+    local reqRight
+    if qtyKnown then
+        local ownedHex = (owned >= qty) and Economy:ColorToHex(colors.Auction) or sepHex
+        reqRight = string.format("%dx %s %s(%d owned)|r", qty, targetName, ownedHex, owned)
+    else
+        local amberHex = Economy:ColorToHex(colors.Vendor)
+        reqRight = string.format("%s %s%s|r", targetName, amberHex, tipCfg.WritQtyUnknownSuffix)
+    end
+
+    local turnInMarket = Economy:SafeNumber(writEval.turnInMarket, nil)
+    local turnInTotal = Economy:SafeNumber(writEval.turnInTotal, nil)
+    local turnInCostRight
+    if not turnInMarket or turnInMarket <= 0 then
+        turnInCostRight = sepHex .. tipCfg.NoAuctionText .. "|r"
+    elseif not qtyKnown then
+        turnInCostRight = Economy:FormatMoney(turnInMarket) .. " " .. sepHex .. tipCfg.WritPerUnitSuffix .. "|r"
+    elseif qty > 1 then
+        turnInCostRight = Economy:FormatMoney(turnInMarket) .. sep .. Economy:FormatMoney(turnInTotal or (turnInMarket * qty))
+    else
+        turnInCostRight = Economy:FormatMoney(turnInTotal or turnInMarket)
+    end
+
+    local totalCost = Economy:SafeNumber(writEval.totalCost, nil)
+    local writCost = Economy:SafeNumber(writEval.writCost, 0) or 0
+    local totalRight
+    if totalCost ~= nil then
+        totalRight = Economy:FormatMoney(totalCost)
+    elseif turnInMarket and turnInMarket > 0 and not qtyKnown then
+        local writPart = (writCost > 0) and Economy:FormatMoney(writCost) or Economy:FormatMoney(0)
+        totalRight = writPart .. " " .. sepHex .. tipCfg.WritAcceptHintText .. "|r"
+    else
+        totalRight = sepHex .. tipCfg.NoAuctionText .. "|r"
+    end
+
+    local rep = Economy:SafeNumber(writEval.rep, nil)
+    local costPer100Rep = Economy:SafeNumber(writEval.costPer100Rep, nil)
+    local costPerRepRight = nil
+    local costPerRepColor = colors.TextMuted
+    if rep and rep > 0 then
+        if costPer100Rep ~= nil then
+            if costPer100Rep <= writsCfg.CheapRepCopperPer100 then
+                costPerRepColor = colors.Auction
+            elseif costPer100Rep <= writsCfg.MidRepCopperPer100 then
+                costPerRepColor = colors.Vendor
+            else
+                costPerRepColor = colors.TextDanger
+            end
+            local repHex = Economy:ColorToHex(costPerRepColor)
+            costPerRepRight = string.format("%s%s|r %s(%d rep)|r", repHex, Economy:FormatMoney(costPer100Rep), sepHex, rep)
+        elseif not qtyKnown then
+            costPerRepRight = sepHex .. string.format("-- (%d rep · qty unknown)", rep) .. "|r"
+        else
+            costPerRepRight = sepHex .. string.format("-- (%d rep)", rep) .. "|r"
+        end
+    end
+
+    local minAvgRight = nil
+    local stockRight = nil
+    local stockColor = colors.TextPrimary
+    if shiftHeld then
+        local rawMin = Economy:SafeNumber(writEval.turnInMinBuyout, nil)
+        local rawHist = Economy:SafeNumber(writEval.turnInHistorical, nil)
+        local validMin = (rawMin and rawMin > 0) and rawMin or nil
+        local validHist = (rawHist and rawHist > 0) and rawHist or nil
+        if validMin or validHist then
+            local minStr = validMin and Economy:FormatMoney(validMin) or (sepHex .. "--|r")
+            local histStr = validHist and Economy:FormatMoney(validHist) or (sepHex .. "--|r")
+            minAvgRight = minStr .. sep .. histStr
+        end
+
+        local volume = Economy:SafeNumber(writEval.turnInVolume, nil)
+        if volume ~= nil then
+            stockRight = string.format("%d listed", volume)
+            if volume <= writsCfg.LowStockThreshold then
+                stockColor = colors.Vendor
+            else
+                stockColor = colors.TextPrimary
+            end
+        end
+    end
+
+    return {
+        reqRight        = reqRight,
+        turnInCostRight = turnInCostRight,
+        totalRight      = totalRight,
+        costPerRepRight = costPerRepRight,
+        costPerRepColor = costPerRepColor,
+        minAvgRight     = minAvgRight,
+        stockRight      = stockRight,
+        stockColor      = stockColor,
+    }
 end
 
 local function SafeReadBagItemContext(bag, slot)
@@ -205,85 +535,277 @@ local function AppendOrRefreshTooltip(tip)
         return
     end
 
-    local marketRight, appraisalRight, appraisalColor = BuildAppraisalText(eval)
-    if not appraisalRight then
-        return
+    local okN, tipName = pcall(tip.GetName, tip)
+    local safeTipName = okN and Economy:SafeString(tipName, nil) or nil
+
+    local ownedTotal = (Economy.InventoryService and Economy.InventoryService.GetOwnedQuantity)
+        and Economy.InventoryService:GetOwnedQuantity(eval.itemID)
+        or 0
+    local shiftHeld = (type(IsShiftKeyDown) == "function" and IsShiftKeyDown()) and true or false
+    local lines = BuildAppraisalLines(eval, ownedTotal, shiftHeld)
+
+    local writLines = nil
+    local writsCfg = Config.Writs
+    if type(writsCfg) == "table" and writsCfg.Enabled
+        and Economy.PriceService and type(Economy.PriceService.EvaluateWrit) == "function"
+    then
+        -- WHY: Detect writ tier from Blizzard's original lines 2..5 BEFORE appending PGS_Economy lines.
+        local detectedTier = DetectWritTierFromTooltip(tip, safeTipName)
+        local writName = Economy:SafeString(eval.name, nil)
+        if not writName and safeTipName then
+            local line1 = _G[safeTipName .. "TextLeft1"]
+            if line1 and type(line1.GetText) == "function" then
+                local ok1, raw1 = pcall(line1.GetText, line1)
+                -- WHY: Guard TextLeft1 GetText() with SafeString before reading writ name in WoW 16001.
+                writName = ok1 and Economy:SafeString(raw1, nil) or nil
+            end
+        end
+        local writEval = Economy.PriceService:EvaluateWrit(eval.itemID, writName, eval.marketUnit, detectedTier)
+        if writEval then
+            writLines = BuildWritLines(writEval, shiftHeld)
+        end
     end
 
     -- If already injected for this tooltip pass (e.g., SetBagItem post-hook enriching stack count/bind state), update in place.
     if st and st.injected and st.itemID == eval.itemID then
-        if st.marketRightFS then
-            if marketRight then
-                pcall(st.marketRightFS.SetText, st.marketRightFS, marketRight)
-            elseif eval.verdict == "SOULBOUND" then
-                pcall(st.marketRightFS.SetText, st.marketRightFS, "|cff8f96a3Soulbound|r")
+        local tipCfg = Config.Tooltip
+        if lines then
+            if st.vendorLeftFS then pcall(st.vendorLeftFS.SetText, st.vendorLeftFS, lines.vendorLeft) end
+            if st.vendorRightFS then pcall(st.vendorRightFS.SetText, st.vendorRightFS, lines.vendorRight) end
+            if st.auctionLeftFS then pcall(st.auctionLeftFS.SetText, st.auctionLeftFS, lines.auctionLeft) end
+            if st.auctionRightFS then pcall(st.auctionRightFS.SetText, st.auctionRightFS, lines.auctionRight) end
+            if st.bestRightFS then pcall(st.bestRightFS.SetText, st.bestRightFS, lines.bestRight) end
+            if st.minBuyoutRightFS and lines.minBuyoutRight then
+                pcall(st.minBuyoutRightFS.SetText, st.minBuyoutRightFS, lines.minBuyoutRight)
             end
+            if st.afterFeesRightFS and lines.afterFeesRight then
+                pcall(st.afterFeesRightFS.SetText, st.afterFeesRightFS, lines.afterFeesRight)
+            end
+            if st.latestScanRightFS and lines.latestScanRight then
+                pcall(st.latestScanRightFS.SetText, st.latestScanRightFS, lines.latestScanRight)
+            end
+            if writLines then
+                if st.writReqRightFS then pcall(st.writReqRightFS.SetText, st.writReqRightFS, writLines.reqRight) end
+                if st.writTurnInRightFS then pcall(st.writTurnInRightFS.SetText, st.writTurnInRightFS, writLines.turnInCostRight) end
+                if st.writTotalRightFS then pcall(st.writTotalRightFS.SetText, st.writTotalRightFS, writLines.totalRight) end
+                if st.writRepRightFS and writLines.costPerRepRight then
+                    pcall(st.writRepRightFS.SetText, st.writRepRightFS, writLines.costPerRepRight)
+                    if writLines.costPerRepColor and st.writRepRightFS.SetTextColor then
+                        pcall(st.writRepRightFS.SetTextColor, st.writRepRightFS, writLines.costPerRepColor.r, writLines.costPerRepColor.g, writLines.costPerRepColor.b)
+                    end
+                end
+                if st.writMinAvgRightFS and writLines.minAvgRight then
+                    pcall(st.writMinAvgRightFS.SetText, st.writMinAvgRightFS, writLines.minAvgRight)
+                end
+                if st.writStockRightFS and writLines.stockRight then
+                    pcall(st.writStockRightFS.SetText, st.writStockRightFS, writLines.stockRight)
+                    if writLines.stockColor and st.writStockRightFS.SetTextColor then
+                        pcall(st.writStockRightFS.SetTextColor, st.writStockRightFS, writLines.stockColor.r, writLines.stockColor.g, writLines.stockColor.b)
+                    end
+                end
+            end
+        else
+            if st.auctionRightFS then pcall(st.auctionRightFS.SetText, st.auctionRightFS, tipCfg.SeparatorHex .. tipCfg.SoulboundText .. "|r") end
+            if st.bestRightFS then pcall(st.bestRightFS.SetText, st.bestRightFS, tipCfg.SeparatorHex .. tipCfg.NoVendorText .. "|r") end
+            if st.minBuyoutRightFS then pcall(st.minBuyoutRightFS.SetText, st.minBuyoutRightFS, tipCfg.SeparatorHex .. tipCfg.NotApplicableText .. "|r") end
+            if st.afterFeesRightFS then pcall(st.afterFeesRightFS.SetText, st.afterFeesRightFS, tipCfg.SeparatorHex .. tipCfg.NotApplicableText .. "|r") end
         end
-        if st.appraisalRightFS then
-            pcall(st.appraisalRightFS.SetText, st.appraisalRightFS, appraisalRight)
-            if not (InCombatLockdown and InCombatLockdown()) then
-                pcall(tip.Show, tip)
-            end
+        st.renderedShiftHeld = shiftHeld
+        if not (InCombatLockdown and InCombatLockdown()) then
+            pcall(tip.Show, tip)
         end
         return
     end
 
-    if TooltipAlreadyHasAppraisal(tip) then
+    if not lines or TooltipAlreadyHasAppraisal(tip) then
         return
     end
 
-    local okN, tipName = pcall(tip.GetName, tip)
-    local safeTipName = okN and Economy:SafeString(tipName, nil) or nil
     local muted = Config.Colors.TextMuted
+    local primary = Config.Colors.TextPrimary
+    local cyan = _G.PGS.Config.Theme.Accents.Cyan
+    local tipCfg = Config.Tooltip
 
     if st then
         st.injected = true
         st.itemID = eval.itemID
-        st.marketRightFS = nil
-        st.appraisalRightFS = nil
+        st.renderedShiftHeld = shiftHeld
+        st.vendorLeftFS = nil
+        st.vendorRightFS = nil
+        st.auctionLeftFS = nil
+        st.auctionRightFS = nil
+        st.minBuyoutRightFS = nil
+        st.afterFeesRightFS = nil
+        st.latestScanRightFS = nil
+        st.bestRightFS = nil
+        st.writReqRightFS = nil
+        st.writTurnInRightFS = nil
+        st.writTotalRightFS = nil
+        st.writRepRightFS = nil
+        st.writMinAvgRightFS = nil
+        st.writStockRightFS = nil
     end
 
-    if marketRight then
-        tip:AddDoubleLine(
-            Config.Tooltip.MarketLabel,
-            marketRight,
-            muted.r, muted.g, muted.b,
-            1, 1, 1
-        )
-        local okNum, numLines = pcall(tip.NumLines, tip)
-        local safeIdx = okNum and Economy:SafeNumber(numLines, nil) or nil
-        if safeTipName and safeIdx then
-            local leftFS = _G[safeTipName .. "TextLeft" .. safeIdx]
-            local rightFS = _G[safeTipName .. "TextRight" .. safeIdx]
-            StyleTooltipLineFont(leftFS)
-            StyleTooltipLineFont(rightFS)
-            if st then
-                st.marketRightFS = rightFS
-            end
-        end
-    end
+    -- Section 1: ECONOMY
+    AppendSectionHeader(tip, safeTipName, st, "econDividerTex", tipCfg.EconomySectionLabel, cyan.r, cyan.g, cyan.b)
 
-    tip:AddDoubleLine(
-        Config.Tooltip.AppraisalLabel,
-        appraisalRight,
+    local vLeft, vRight = AppendDoubleLineStyled(
+        tip, safeTipName,
+        lines.vendorLeft, lines.vendorRight,
         muted.r, muted.g, muted.b,
-        appraisalColor.r, appraisalColor.g, appraisalColor.b
+        primary.r, primary.g, primary.b
     )
-    local okNum2, numLines2 = pcall(tip.NumLines, tip)
-    local safeIdx2 = okNum2 and Economy:SafeNumber(numLines2, nil) or nil
-    if safeTipName and safeIdx2 then
-        local leftFS = _G[safeTipName .. "TextLeft" .. safeIdx2]
-        local rightFS = _G[safeTipName .. "TextRight" .. safeIdx2]
-        StyleTooltipLineFont(leftFS)
-        StyleTooltipLineFont(rightFS)
-        if st then
-            st.appraisalRightFS = rightFS
+    local aLeft, aRight = AppendDoubleLineStyled(
+        tip, safeTipName,
+        lines.auctionLeft, lines.auctionRight,
+        muted.r, muted.g, muted.b,
+        primary.r, primary.g, primary.b
+    )
+    local _, bRight = AppendDoubleLineStyled(
+        tip, safeTipName,
+        tipCfg.BestOptionLabel, lines.bestRight,
+        muted.r, muted.g, muted.b,
+        lines.bestColor.r, lines.bestColor.g, lines.bestColor.b
+    )
+
+    -- Section 2: WRIT TURN-IN (for recognized Craft/Trade Writs)
+    local wReqRight = nil
+    local wTurnInRight = nil
+    local wTotalRight = nil
+    local wRepRight = nil
+    if writLines then
+        local vendorCol = Config.Colors.Vendor
+        AppendSectionHeader(tip, safeTipName, st, "writDividerTex", tipCfg.WritSectionLabel, vendorCol.r, vendorCol.g, vendorCol.b)
+        _, wReqRight = AppendDoubleLineStyled(
+            tip, safeTipName,
+            tipCfg.WritRequiresLabel, writLines.reqRight,
+            muted.r, muted.g, muted.b,
+            primary.r, primary.g, primary.b
+        )
+        _, wTurnInRight = AppendDoubleLineStyled(
+            tip, safeTipName,
+            tipCfg.WritTurnInCostLabel, writLines.turnInCostRight,
+            muted.r, muted.g, muted.b,
+            primary.r, primary.g, primary.b
+        )
+        _, wTotalRight = AppendDoubleLineStyled(
+            tip, safeTipName,
+            tipCfg.WritTotalCostLabel, writLines.totalRight,
+            muted.r, muted.g, muted.b,
+            primary.r, primary.g, primary.b
+        )
+        if writLines.costPerRepRight then
+            local repCol = writLines.costPerRepColor or muted
+            _, wRepRight = AppendDoubleLineStyled(
+                tip, safeTipName,
+                tipCfg.WritCostPerRepLabel, writLines.costPerRepRight,
+                muted.r, muted.g, muted.b,
+                repCol.r, repCol.g, repCol.b
+            )
         end
+    end
+
+    -- Section 3: MARKET DETAILS (Shift-held only)
+    local wMinAvgRight = nil
+    local wStockRight = nil
+    local mRight = nil
+    local fRight = nil
+    local sRight = nil
+    if shiftHeld and lines.latestScanRight then
+        AppendSectionHeader(tip, safeTipName, st, "detailsDividerTex", tipCfg.MarketDetailsLabel, muted.r, muted.g, muted.b)
+        if writLines and writLines.minAvgRight then
+            _, wMinAvgRight = AppendDoubleLineStyled(
+                tip, safeTipName,
+                tipCfg.WritMinAvgLabel, writLines.minAvgRight,
+                muted.r, muted.g, muted.b,
+                primary.r, primary.g, primary.b
+            )
+        end
+        if writLines and writLines.stockRight then
+            local stockCol = writLines.stockColor or primary
+            _, wStockRight = AppendDoubleLineStyled(
+                tip, safeTipName,
+                tipCfg.WritStockLabel, writLines.stockRight,
+                muted.r, muted.g, muted.b,
+                stockCol.r, stockCol.g, stockCol.b
+            )
+        end
+        if lines.minBuyoutRight then
+            _, mRight = AppendDoubleLineStyled(
+                tip, safeTipName,
+                tipCfg.MinBuyoutLabel, lines.minBuyoutRight,
+                muted.r, muted.g, muted.b,
+                muted.r, muted.g, muted.b
+            )
+        end
+        if lines.afterFeesRight then
+            _, fRight = AppendDoubleLineStyled(
+                tip, safeTipName,
+                tipCfg.AfterFeesLabel, lines.afterFeesRight,
+                muted.r, muted.g, muted.b,
+                muted.r, muted.g, muted.b
+            )
+        end
+        _, sRight = AppendDoubleLineStyled(
+            tip, safeTipName,
+            tipCfg.LatestScanLabel, lines.latestScanRight,
+            muted.r, muted.g, muted.b,
+            primary.r, primary.g, primary.b
+        )
+    end
+
+    if st then
+        st.vendorLeftFS = vLeft
+        st.vendorRightFS = vRight
+        st.auctionLeftFS = aLeft
+        st.auctionRightFS = aRight
+        st.minBuyoutRightFS = mRight
+        st.afterFeesRightFS = fRight
+        st.latestScanRightFS = sRight
+        st.bestRightFS = bRight
+        st.writReqRightFS = wReqRight
+        st.writTurnInRightFS = wTurnInRight
+        st.writTotalRightFS = wTotalRight
+        st.writRepRightFS = wRepRight
+        st.writMinAvgRightFS = wMinAvgRight
+        st.writStockRightFS = wStockRight
     end
 
     -- WHY: Never call tip:Show() from addon code during InCombatLockdown() so GameTooltip sizing is never tainted in combat.
     if not (InCombatLockdown and InCombatLockdown()) then
         pcall(tip.Show, tip)
+    end
+end
+
+local function ClearLineRefs(tst)
+    tst.injected = false
+    tst.itemID = nil
+    tst.renderedShiftHeld = nil
+    tst.bagContext = nil
+    tst.vendorLeftFS = nil
+    tst.vendorRightFS = nil
+    tst.auctionLeftFS = nil
+    tst.auctionRightFS = nil
+    tst.minBuyoutRightFS = nil
+    tst.afterFeesRightFS = nil
+    tst.latestScanRightFS = nil
+    tst.bestRightFS = nil
+    tst.writReqRightFS = nil
+    tst.writTurnInRightFS = nil
+    tst.writTotalRightFS = nil
+    tst.writRepRightFS = nil
+    tst.writMinAvgRightFS = nil
+    tst.writStockRightFS = nil
+    for i = 1, #DIVIDER_KEYS do
+        local tex = tst[DIVIDER_KEYS[i]]
+        if tex then
+            if tex.ClearAllPoints then
+                tex:ClearAllPoints()
+            end
+            if tex.Hide then
+                tex:Hide()
+            end
+        end
     end
 end
 
@@ -303,11 +825,7 @@ local function HookTooltipLifecycle(tip)
             if tst then
                 -- WHY: GameTooltip:SetHyperlink fires OnTooltipCleared internally before building lines,
                 -- so explicitContext (set by TerminalWindow row OnEnter) must survive until OnHide or ClearExplicitContext.
-                tst.injected = false
-                tst.itemID = nil
-                tst.bagContext = nil
-                tst.marketRightFS = nil
-                tst.appraisalRightFS = nil
+                ClearLineRefs(tst)
             end
         end)
     end
@@ -315,12 +833,8 @@ local function HookTooltipLifecycle(tip)
         tip:HookScript("OnHide", function(selfTip)
             local tst = GetState(selfTip)
             if tst then
-                tst.injected = false
-                tst.itemID = nil
-                tst.bagContext = nil
+                ClearLineRefs(tst)
                 tst.explicitContext = nil
-                tst.marketRightFS = nil
-                tst.appraisalRightFS = nil
             end
         end)
     end
@@ -353,6 +867,59 @@ function TooltipAppraisal:RefreshTooltip(tip)
     AppendOrRefreshTooltip(tip)
 end
 
+local function RefreshTooltipForShift(tip, shiftHeld)
+    if not Config.Tooltip.Enabled or not IsAllowedTooltip(tip) then
+        return
+    end
+    -- WHY: Never call SetBagItem, owner.UpdateTooltip, SetHyperlink, or Show during combat lockdown (16001 taint guard).
+    if InCombatLockdown and InCombatLockdown() then
+        return
+    end
+    if type(tip.IsShown) ~= "function" or not tip:IsShown() or type(tip.GetItem) ~= "function" then
+        return
+    end
+
+    local st = GetState(tip)
+    if not st or not st.injected or st.renderedShiftHeld == shiftHeld then
+        return
+    end
+
+    local okItem, _, rawLink = pcall(tip.GetItem, tip)
+    -- WHY: Guard tip:GetItem() hyperlink with IsSecret before string emptiness checks in WoW 16001.
+    local itemLink = okItem and Economy:SafeString(rawLink, nil) or nil
+    if not itemLink or itemLink == "" then
+        return
+    end
+
+    if st.bagContext and st.bagContext.bag ~= nil and st.bagContext.slot ~= nil and type(tip.SetBagItem) == "function" then
+        -- Snapshot bag/slot before SetBagItem triggers OnTooltipCleared and clears st.bagContext.
+        local bag, slot = st.bagContext.bag, st.bagContext.slot
+        -- WHY: Call SetBagItem on GameTooltip rather than invoking methods on secure ContainerFrameItemButton slots;
+        -- re-invoke GameTooltip_ShowCompareItem when Shift is held so gear comparison tooltips do not blink away on clear.
+        pcall(tip.SetBagItem, tip, bag, slot)
+        if shiftHeld and tip == _G.GameTooltip and type(_G.GameTooltip_ShowCompareItem) == "function" then
+            pcall(_G.GameTooltip_ShowCompareItem, tip)
+        end
+        return
+    end
+
+    if type(tip.GetOwner) == "function" then
+        local okOwn, owner = pcall(tip.GetOwner, tip)
+        -- WHY: Guard GetOwner() with IsSecret and IsForbiddenFrame before reading UpdateTooltip in WoW 16001.
+        if okOwn and owner and not Economy:IsSecret(owner) and not Economy:IsForbiddenFrame(owner)
+            and type(owner.UpdateTooltip) == "function"
+        then
+            pcall(owner.UpdateTooltip, owner)
+            return
+        end
+    end
+
+    if type(tip.SetHyperlink) == "function" then
+        pcall(tip.SetHyperlink, tip, itemLink)
+        pcall(tip.Show, tip)
+    end
+end
+
 function TooltipAppraisal:Init()
     if self.initialized then
         return
@@ -361,6 +928,29 @@ function TooltipAppraisal:Init()
 
     HookTooltipLifecycle(_G.GameTooltip)
     HookTooltipLifecycle(_G.ItemRefTooltip)
+
+    if type(CreateFrame) == "function" then
+        local modFrame = CreateFrame("Frame")
+        if _G.PGS and _G.PGS.UIKit and _G.PGS.UIKit.MarkOwned then
+            _G.PGS.UIKit:MarkOwned(modFrame)
+        end
+        modFrame:RegisterEvent("MODIFIER_STATE_CHANGED")
+        modFrame:SetScript("OnEvent", function(_, _, key)
+            -- WHY: Check Economy:IsSecret(key) BEFORE string comparison on MODIFIER_STATE_CHANGED args in WoW 16001.
+            if Economy:IsSecret(key) or (key ~= "LSHIFT" and key ~= "RSHIFT") then
+                return
+            end
+            if isModifierRefreshing then
+                return
+            end
+            isModifierRefreshing = true
+            local shiftHeld = (type(IsShiftKeyDown) == "function" and IsShiftKeyDown()) and true or false
+            pcall(RefreshTooltipForShift, _G.GameTooltip, shiftHeld)
+            pcall(RefreshTooltipForShift, _G.ItemRefTooltip, shiftHeld)
+            isModifierRefreshing = false
+        end)
+        self.modifierFrame = modFrame
+    end
 
     if _G.GameTooltip and type(_G.GameTooltip.SetBagItem) == "function" then
         hooksecurefunc(_G.GameTooltip, "SetBagItem", function(tip, bag, slot)
@@ -379,6 +969,31 @@ function TooltipAppraisal:Init()
                 st.bagContext = { bag = safeBag, slot = safeSlot, count = count, isBound = isBound }
             end
             AppendOrRefreshTooltip(tip)
+        end)
+    end
+
+    if type(TooltipDataProcessor) == "table"
+        and type(TooltipDataProcessor.AddLinePreCall) == "function"
+        and type(Enum) == "table"
+        and type(Enum.TooltipDataLineType) == "table"
+        and Enum.TooltipDataLineType.SellPrice ~= nil
+    then
+        TooltipDataProcessor.AddLinePreCall(Enum.TooltipDataLineType.SellPrice, function(tooltip)
+            -- WHY: 1) Skipping Blizzard's Enum.TooltipDataLineType.SellPrice line cleanly consolidates
+            -- vendor pricing into the ECONOMY section without leaving an empty gap.
+            -- 2) Never reading/mutating lineData and returning false during InCombatLockdown() avoids
+            -- WoW 16001 Secret Value arithmetic / tooltip money-frame taint in combat and lets
+            -- Config.Tooltip.HideNativeSellPrice act as a 1-line kill switch.
+            if not Config or type(Config.Tooltip) ~= "table" or not Config.Tooltip.Enabled or Config.Tooltip.HideNativeSellPrice ~= true then
+                return false
+            end
+            if InCombatLockdown and InCombatLockdown() then
+                return false
+            end
+            if not IsAllowedTooltip(tooltip) then
+                return false
+            end
+            return true
         end)
     end
 

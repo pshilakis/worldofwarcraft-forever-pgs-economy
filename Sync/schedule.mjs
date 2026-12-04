@@ -35,7 +35,7 @@ function buildTaskXml({ nodeExe, pullScript, workingDir, intervalMinutes, userId
   return `<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
-    <Description>Hourly market snapshot sync for PGS_Economy (WoW Forever).</Description>
+    <Description>Background market snapshot sync every ${intervalMinutes}m for PGS_Economy (WoW Forever).</Description>
   </RegistrationInfo>
   <Triggers>
     <TimeTrigger>

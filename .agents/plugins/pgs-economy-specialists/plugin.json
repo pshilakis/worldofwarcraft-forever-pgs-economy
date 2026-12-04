@@ -1,0 +1,12 @@
+{
+  "name": "pgs-economy-specialists",
+  "displayName": "PGS Economy Specialist Team",
+  "version": "1.0.0",
+  "description": "Domain-scoped specialist subagents and shared engineering rules for the standalone PGS_Economy WoW Forever (16001) addon and market sync pipeline.",
+  "suggestedPrompts": [
+    "Audit or fix cloud/local market sync with pgs-econ-sync",
+    "Update valuation formulas or live AH scan logic with pgs-econ-pricing",
+    "Enhance candlestick charts or order-book depth with pgs-econ-charts",
+    "Refine /econ terminal layout or item tooltip appraisal with pgs-econ-terminal"
+  ]
+}

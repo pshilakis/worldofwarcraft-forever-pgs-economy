@@ -373,7 +373,356 @@ function escapeLuaString(str) {
     .replace(/\n/g, "\\n");
 }
 
-export function serializeSnapshotToLua(meta, itemStatsMap, historyObj, pricingCfg) {
+function extractTextValue(val, depth = 0) {
+  if (depth > 3 || val === null || val === undefined) return "";
+  if (typeof val === "string") return val;
+  if (typeof val === "object") {
+    if (typeof val.en_US === "string") return val.en_US;
+    if (typeof val.en_GB === "string") return val.en_GB;
+    if (val.display_string !== undefined) {
+      const ds = extractTextValue(val.display_string, depth + 1);
+      if (ds) return ds;
+    }
+    if (val.name !== undefined) {
+      const nm = extractTextValue(val.name, depth + 1);
+      if (nm) return nm;
+    }
+  }
+  return "";
+}
+
+function extractIdFromHref(href, pattern) {
+  if (typeof href !== "string") return null;
+  const match = href.match(pattern);
+  if (!match) return null;
+  const id = Number(match[1]);
+  return Number.isFinite(id) && id > 0 ? Math.floor(id) : null;
+}
+
+function extractItemMaxStack(doc) {
+  if (!doc || typeof doc !== "object") return null;
+  for (const raw of [doc.max_stack, doc.maxStack, doc.stackable]) {
+    const num = Number(raw);
+    if (Number.isFinite(num) && num > 0) {
+      return Math.floor(num);
+    }
+  }
+  // WHY: Blizzard item search documents omit max_stack and instead expose is_stackable;
+  // never use max_count here because max_count tracks Unique limit (0 for most items), not stack size.
+  if (doc.is_stackable === false || doc.preview_item?.is_stackable === false) {
+    return 1;
+  }
+  return null;
+}
+
+export function parseWritTargetName(itemName) {
+  if (typeof itemName !== "string") return null;
+  const match = itemName.trim().match(/^Craftsman's Writ(?::|\s*-\s*)\s*(.+)$/i);
+  if (!match) return null;
+  const target = match[1].trim();
+  return target.length > 0 ? target : null;
+}
+
+export function parseWritQtyFromText(text) {
+  if (typeof text !== "string") return null;
+  const match = text.match(/\b(?:requesting|deliver|bring)\s+(\d+)\s+/i);
+  if (!match) return null;
+  const qty = Number.parseInt(match[1], 10);
+  return Number.isSafeInteger(qty) && qty > 0 ? qty : null;
+}
+
+export function detectWritTierFromItem(itemObj) {
+  if (!itemObj || typeof itemObj !== "object") return null;
+
+  const matchTier = (text) => {
+    if (typeof text !== "string" || !text) return null;
+    if (/\bArtisan\b/i.test(text)) return "Artisan";
+    if (/\bExpert\b/i.test(text)) return "Expert";
+    if (/\bJourneyman\b/i.test(text)) return "Journeyman";
+    return null;
+  };
+
+  const priorityFields = [
+    itemObj?.preview_item?.binding?.name,
+    itemObj?.preview_item?.description,
+    itemObj?.preview_item?.subtext,
+    itemObj?.preview_item?.name_description?.display_string,
+    itemObj?.preview_item?.requirements?.skill?.display_string,
+    itemObj?.preview_item?.requirements?.level?.display_string,
+    itemObj?.preview_item?.requirements?.level,
+    itemObj?.requirements?.level,
+    itemObj?.description,
+    itemObj?.subtext,
+    itemObj?.name,
+  ];
+
+  for (const candidate of priorityFields) {
+    const tier = matchTier(extractTextValue(candidate));
+    if (tier) return tier;
+  }
+
+  try {
+    return matchTier(JSON.stringify(itemObj));
+  } catch {
+    return null;
+  }
+}
+
+function buildCachedWritMaps(prevIndex) {
+  const nameToItem = {};
+  if (prevIndex?.nameToItem && typeof prevIndex.nameToItem === "object") {
+    for (const [k, v] of Object.entries(prevIndex.nameToItem)) {
+      const norm = String(k).trim().toLowerCase();
+      const itemID = Number(v?.itemID);
+      if (norm && Number.isFinite(itemID) && itemID > 0) {
+        const maxStackNum = Number(v?.maxStack);
+        const maxStack = Number.isFinite(maxStackNum) && maxStackNum > 0 ? Math.floor(maxStackNum) : null;
+        nameToItem[norm] = { itemID: Math.floor(itemID), maxStack };
+      }
+    }
+  }
+
+  const cachedQtyByTarget = new Map();
+  if (prevIndex?.nameToQty && typeof prevIndex.nameToQty === "object") {
+    for (const [k, qVal] of Object.entries(prevIndex.nameToQty)) {
+      const norm = String(k).trim().toLowerCase();
+      const qty = Number(qVal);
+      if (norm && Number.isInteger(qty) && qty > 0) {
+        cachedQtyByTarget.set(norm, qty);
+      }
+    }
+  }
+  if (prevIndex?.items && typeof prevIndex.items === "object") {
+    for (const entry of Object.values(prevIndex.items)) {
+      const tName = typeof entry?.name === "string" ? entry.name.trim().toLowerCase() : "";
+      const qty = Number(entry?.qty);
+      if (tName && Number.isInteger(qty) && qty > 0 && !cachedQtyByTarget.has(tName)) {
+        cachedQtyByTarget.set(tName, qty);
+      }
+    }
+  }
+
+  return { nameToItem, cachedQtyByTarget };
+}
+
+async function resolveTargetItemFromBlizzard(region, headers, targetName, normalizedTarget, itemStatsMap) {
+  const targetUrl =
+    `https://${region}.api.blizzard.com/data/wow/search/item` +
+    `?namespace=static-forever-${region}` +
+    `&name.en_US=${encodeURIComponent(targetName)}&orderby=id&_pageSize=25&_page=1`;
+  const searchJson = await fetchJson(targetUrl, headers, true);
+  const results = Array.isArray(searchJson?.results) ? searchJson.results : [];
+  const matches = [];
+
+  for (const entry of results) {
+    const doc = entry?.data || entry;
+    if (!doc || typeof doc !== "object") continue;
+    const candName = extractTextValue(doc.name);
+    if (!candName || candName.trim().toLowerCase() !== normalizedTarget) continue;
+    const candId = Number(doc.id) || extractIdFromHref(entry?.key?.href, /\/item\/(\d+)/);
+    if (!Number.isFinite(candId) || candId <= 0) continue;
+
+    matches.push({
+      itemID: Math.floor(candId),
+      maxStack: extractItemMaxStack(doc),
+    });
+  }
+
+  if (matches.length === 0) return null;
+
+  matches.sort((a, b) => {
+    const aInStats = itemStatsMap instanceof Map && itemStatsMap.has(a.itemID) ? 1 : 0;
+    const bInStats = itemStatsMap instanceof Map && itemStatsMap.has(b.itemID) ? 1 : 0;
+    if (aInStats !== bInStats) return bInStats - aInStats;
+    return a.itemID - b.itemID;
+  });
+
+  return matches[0];
+}
+
+async function fetchWritQuestQuantities(region, headers) {
+  const qtyByTarget = new Map();
+  try {
+    const questUrl =
+      `https://${region}.api.blizzard.com/data/wow/search/quest` +
+      `?namespace=static-forever-${region}` +
+      `&title.en_US=Craftsman%27s%20Writ&_pageSize=100&_page=1`;
+    const questJson = await fetchJson(questUrl, headers, true);
+    const results = Array.isArray(questJson?.results) ? questJson.results : [];
+    for (const entry of results) {
+      const q = entry?.data || entry;
+      if (!q || typeof q !== "object") continue;
+      const title = extractTextValue(q.title);
+      const targetName = parseWritTargetName(title);
+      if (!targetName) continue;
+
+      const desc = extractTextValue(q.description);
+      const objText = extractTextValue(q.objectives_text);
+      const qty = parseWritQtyFromText(desc) ?? parseWritQtyFromText(objText);
+      if (qty !== null) {
+        const norm = targetName.toLowerCase();
+        if (!qtyByTarget.has(norm)) {
+          qtyByTarget.set(norm, qty);
+        }
+      }
+    }
+  } catch {
+    // WHY: Quest search is optional on Forever static namespaces; ignore failures so item indexing stays resilient.
+  }
+  return qtyByTarget;
+}
+
+export async function refreshWritIndexIfNeeded(region, token, prevIndex, itemStatsMap, pricingCfg, nowSec) {
+  if (pricingCfg?.writIndexEnabled === false) {
+    return prevIndex || null;
+  }
+
+  const refreshHoursRaw = Number(pricingCfg?.writIndexRefreshHours ?? 24);
+  const refreshSec = Number.isFinite(refreshHoursRaw) && refreshHoursRaw >= 0
+    ? refreshHoursRaw * 3600
+    : 24 * 3600;
+  const prevUpdatedAt = Number(prevIndex?.updatedAt);
+  if (
+    prevIndex &&
+    Number.isFinite(prevUpdatedAt) &&
+    nowSec - prevUpdatedAt < refreshSec &&
+    prevIndex.items &&
+    Object.keys(prevIndex.items).length > 0
+  ) {
+    return prevIndex;
+  }
+
+  // WHY: Never allow static-forever item/quest search errors (403/404/timeout) to break hourly AH pricing sync.
+  try {
+    const headers = { Authorization: `Bearer ${token}` };
+    const maxPages = Math.max(1, Math.floor(Number(pricingCfg?.writMaxSearchPages ?? 15)));
+    const discoveredWrits = new Map();
+
+    for (let page = 1; page <= maxPages; page += 1) {
+      const writSearchUrl =
+        `https://${region}.api.blizzard.com/data/wow/search/item` +
+        `?namespace=static-forever-${region}` +
+        `&name.en_US=Craftsman%27s%20Writ&orderby=id&_pageSize=100&_page=${page}`;
+      const searchJson = await fetchJson(writSearchUrl, headers, true);
+      if (searchJson === null) {
+        if (page === 1) {
+          console.warn(
+            `[PGS_Economy writ index] Warning: static-forever-${region} writ item search returned 404; keeping prior index.`
+          );
+          return prevIndex || null;
+        }
+        break;
+      }
+
+      const results = Array.isArray(searchJson?.results) ? searchJson.results : [];
+      if (results.length === 0) break;
+
+      for (const entry of results) {
+        const doc = entry?.data || entry;
+        if (!doc || typeof doc !== "object") continue;
+        const writItemID = Number(doc.id) || extractIdFromHref(entry?.key?.href, /\/item\/(\d+)/);
+        if (!Number.isFinite(writItemID) || writItemID <= 0) continue;
+
+        const writName = extractTextValue(doc.name);
+        const targetName = parseWritTargetName(writName);
+        if (!targetName) continue;
+
+        const id = Math.floor(writItemID);
+        if (!discoveredWrits.has(id)) {
+          discoveredWrits.set(id, {
+            writItemID: id,
+            targetName,
+            normalizedTarget: targetName.toLowerCase(),
+            tier: detectWritTierFromItem(doc),
+          });
+        }
+      }
+
+      const pageCount = Number(searchJson?.pageCount);
+      if (Number.isFinite(pageCount) && pageCount > 0 && page >= pageCount) break;
+      if (!Number.isFinite(pageCount) && results.length < 100) break;
+    }
+
+    if (discoveredWrits.size === 0) {
+      if (prevIndex?.items && Object.keys(prevIndex.items).length > 0) {
+        console.warn(
+          `[PGS_Economy writ index] Warning: no Craftsman's Writ items returned for ${region}; keeping prior index.`
+        );
+        return prevIndex;
+      }
+      return {
+        schemaVersion: 1,
+        region,
+        updatedAt: nowSec,
+        nameToItem: prevIndex?.nameToItem && typeof prevIndex.nameToItem === "object" ? { ...prevIndex.nameToItem } : {},
+        items: {},
+      };
+    }
+
+    const { nameToItem, cachedQtyByTarget } = buildCachedWritMaps(prevIndex);
+    const attemptedTargets = new Set();
+
+    for (const writ of discoveredWrits.values()) {
+      if (nameToItem[writ.normalizedTarget] || attemptedTargets.has(writ.normalizedTarget)) {
+        continue;
+      }
+      attemptedTargets.add(writ.normalizedTarget);
+
+      const resolved = await resolveTargetItemFromBlizzard(
+        region,
+        headers,
+        writ.targetName,
+        writ.normalizedTarget,
+        itemStatsMap
+      );
+      if (resolved) {
+        nameToItem[writ.normalizedTarget] = resolved;
+      }
+    }
+
+    const questQtyByTarget = await fetchWritQuestQuantities(region, headers);
+
+    const nextWritItems = {};
+    for (const writ of discoveredWrits.values()) {
+      const resolved = nameToItem[writ.normalizedTarget] || null;
+      const resolvedItemID =
+        resolved && Number.isFinite(resolved.itemID) && resolved.itemID > 0 ? resolved.itemID : null;
+
+      let qty = questQtyByTarget.get(writ.normalizedTarget) ?? cachedQtyByTarget.get(writ.normalizedTarget) ?? null;
+      // WHY: Only default qty to 1 when the resolved target item cannot stack (maxStack === 1),
+      // so stackable writs with unconfirmed quest text remain null rather than misstating 1x cost.
+      if (qty === null && resolved?.maxStack === 1) {
+        qty = 1;
+      }
+
+      nextWritItems[String(writ.writItemID)] = {
+        itemID: resolvedItemID,
+        qty,
+        tier: writ.tier ?? null,
+        name: writ.targetName,
+      };
+    }
+
+    console.log(
+      `[PGS_Economy writ index] Indexed ${Object.keys(nextWritItems).length} writs for ${region} (${Object.keys(nameToItem).length} target items cached).`
+    );
+
+    return {
+      schemaVersion: 1,
+      region,
+      updatedAt: nowSec,
+      nameToItem,
+      items: nextWritItems,
+    };
+  } catch (err) {
+    console.warn(
+      `[PGS_Economy writ index] Warning: failed to refresh static-forever-${region} writ index (${err.message}); keeping prior index.`
+    );
+    return prevIndex || null;
+  }
+}
+
+export function serializeSnapshotToLua(meta, itemStatsMap, historyObj, pricingCfg, writIndexObj = null) {
   const sortedIds = [...itemStatsMap.keys()].sort((a, b) => a - b);
 
   // Select watchlist + top liquid items for order-book depth & candles so Lua load time stays fast.
@@ -430,6 +779,39 @@ export function serializeSnapshotToLua(meta, itemStatsMap, historyObj, pricingCf
       .map((c) => `{ ts = ${c.ts}, o = ${c.o}, h = ${c.h}, l = ${c.l}, c = ${c.c}, v = ${c.v} }`)
       .join(", ");
     lines.push(`    [${itemID}] = { ${cLua} },`);
+  }
+  lines.push("  },");
+  lines.push("  writs = {");
+  if (writIndexObj && typeof writIndexObj.items === "object" && writIndexObj.items !== null) {
+    const writEntries = Object.entries(writIndexObj.items)
+      .map(([k, v]) => ({ writID: Number(k), entry: v }))
+      .filter((row) => Number.isInteger(row.writID) && row.writID > 0)
+      .sort((a, b) => a.writID - b.writID);
+    for (const { writID, entry: w } of writEntries) {
+      if (!w || typeof w !== "object") continue;
+      const itemIDNum = Number(w.itemID);
+      const hasValidItemID = w.itemID !== null && w.itemID !== undefined && Number.isFinite(itemIDNum) && itemIDNum > 0;
+      const hasValidName = typeof w.name === "string" && w.name.trim().length > 0;
+      if (!hasValidItemID && !hasValidName) continue;
+
+      const fields = [];
+      if (hasValidItemID) {
+        fields.push(`itemID = ${Math.floor(itemIDNum)}`);
+      }
+      const qtyNum = Number(w.qty);
+      if (w.qty !== null && w.qty !== undefined && Number.isFinite(qtyNum) && qtyNum > 0) {
+        fields.push(`qty = ${Math.floor(qtyNum)}`);
+      }
+      if (typeof w.tier === "string" && w.tier.trim().length > 0) {
+        fields.push(`tier = "${escapeLuaString(w.tier.trim())}"`);
+      }
+      if (hasValidName) {
+        fields.push(`name = "${escapeLuaString(w.name.trim())}"`);
+      }
+      if (fields.length > 0) {
+        lines.push(`    [${writID}] = { ${fields.join(", ")} },`);
+      }
+    }
   }
   lines.push("  },");
   lines.push("}");
@@ -501,6 +883,17 @@ async function syncTarget(target, config, opts) {
   const prevHistory = loadGzipJson(historyPath);
   const nextHistory = updateHistoryAndComputeHistorical(prevHistory, itemStatsMap, nowSec, config.pricing);
 
+  const writIndexPath = path.join(opts.historyDir, `writ-index-${region}.json.gz`);
+  const prevWritIndex = loadGzipJson(writIndexPath);
+  const nextWritIndex = await refreshWritIndexIfNeeded(
+    region,
+    token,
+    prevWritIndex,
+    itemStatsMap,
+    config.pricing,
+    nowSec
+  );
+
   const luaContent = serializeSnapshotToLua(
     {
       targetId: target.id,
@@ -513,7 +906,8 @@ async function syncTarget(target, config, opts) {
     },
     itemStatsMap,
     nextHistory,
-    config.pricing
+    config.pricing,
+    nextWritIndex
   );
 
   fs.mkdirSync(opts.outDir, { recursive: true });
@@ -523,6 +917,11 @@ async function syncTarget(target, config, opts) {
   writeAtomic(targetOutLua, luaContent);
   saveGzipJsonAtomic(historyPath, nextHistory);
   saveGzipJsonAtomic(outHistoryGz, nextHistory);
+  if (nextWritIndex) {
+    const outWritIndexGz = path.join(opts.outDir, `writ-index-${region}.json.gz`);
+    saveGzipJsonAtomic(writIndexPath, nextWritIndex);
+    saveGzipJsonAtomic(outWritIndexGz, nextWritIndex);
+  }
 
   if (target.id === config.defaultTargetId) {
     writeAtomic(path.join(opts.outDir, "MarketSnapshot.lua"), luaContent);
@@ -659,8 +1058,61 @@ export function runSelfTest() {
   assert.ok(lua.startsWith("-- PGS_Economy MarketSnapshot\n"));
   assert.ok(lua.includes("_G.PGS_Economy_MarketSnapshot = {"));
   assert.ok(lua.includes("[5634] = { market = 1400, minBuyout = 1000, historical = 1300, volume = 153 }"));
+  assert.ok(lua.includes("  writs = {"));
 
-  console.log("sync.mjs --self-test PASSED (all 5 checks verified).");
+  // 6. Craftsman's Writ parsing & Lua writs table serialization
+  assert.equal(parseWritTargetName("Craftsman's Writ - Lifelike Mechanical Toad"), "Lifelike Mechanical Toad");
+  assert.equal(parseWritTargetName("Craftsman's Writ: Thick Armor Kit"), "Thick Armor Kit");
+  assert.equal(parseWritTargetName("Blank Craftsman's Writ"), null);
+  assert.equal(parseWritTargetName("Craftsman's Writ"), null);
+
+  assert.equal(parseWritQtyFromText("Deliver 1 Lifelike Mechanical Toad to Master Craftsman Omarion."), 1);
+  assert.equal(parseWritQtyFromText("The Argent Dawn is requesting 40 Dense Stone."), 40);
+  assert.equal(parseWritQtyFromText("Bring 10 Rugged Armor Kits to Light's Hope Chapel."), 10);
+  assert.equal(parseWritQtyFromText("Craftsman's Writ requesting 0 items"), null);
+  assert.equal(parseWritQtyFromText("No quantity listed"), null);
+
+  assert.equal(detectWritTierFromItem({ description: "Requires Artisan Engineering" }), "Artisan");
+  assert.equal(detectWritTierFromItem({ preview_item: { binding: { name: "Expert" } } }), "Expert");
+  assert.equal(detectWritTierFromItem({ name: { en_US: "Craftsman's Writ - Journeyman Belt" } }), "Journeyman");
+  assert.equal(detectWritTierFromItem({ name: { en_US: "Craftsman's Writ - Thorium Tube" } }), null);
+
+  const sampleWritIndex = {
+    schemaVersion: 1,
+    region: "us",
+    updatedAt: t0,
+    nameToItem: {
+      "lifelike mechanical toad": { itemID: 15999, maxStack: 1 },
+      "dense stone": { itemID: 12365, maxStack: null },
+    },
+    items: {
+      "264136": { itemID: 15999, qty: 1, tier: "Artisan", name: "Lifelike Mechanical Toad" },
+      "22600": { itemID: 12365, qty: null, tier: null, name: "Dense Stone" },
+      "99999": { itemID: null, qty: null, tier: null, name: "" },
+    },
+  };
+  const luaWithWrits = serializeSnapshotToLua(
+    { targetId: "us-normal-horde", region: "us", ruleset: "normal", faction: "horde", houseId: 114, houseName: "Horde Normal Auction House", updatedAt: t0 },
+    statsMap,
+    sameBucketHist,
+    pricingCfg,
+    sampleWritIndex
+  );
+  assert.ok(
+    luaWithWrits.includes('    [264136] = { itemID = 15999, qty = 1, tier = "Artisan", name = "Lifelike Mechanical Toad" },')
+  );
+  assert.ok(luaWithWrits.includes('    [22600] = { itemID = 12365, name = "Dense Stone" },'));
+  assert.ok(!luaWithWrits.includes("[99999]"), "Invalid writ entry without itemID or name must be skipped");
+  assert.ok(
+    luaWithWrits.indexOf("  candles = {") < luaWithWrits.indexOf("  writs = {"),
+    "writs table must appear after candles table"
+  );
+  assert.ok(
+    luaWithWrits.indexOf("[22600]") < luaWithWrits.indexOf("[264136]"),
+    "writs table must be sorted by writ item ID"
+  );
+
+  console.log("sync.mjs --self-test PASSED (all 6 checks verified).");
 }
 
 async function main() {

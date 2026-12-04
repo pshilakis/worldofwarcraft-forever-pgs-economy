@@ -2,9 +2,16 @@ name: Sync WoW Forever Market Data
 
 on:
   schedule:
-    # WHY: Run at off-peak minute :12 UTC (avoiding congested :00/:15/:30/:45 marks) so hourly GitHub Actions runs fire reliably.
-    - cron: "12 * * * *"
+    # WHY: Rename workflow to market-sync.yml on an off-peak prime minute (:23 UTC) to force GitHub Actions scheduler re-indexing after initial repo cron failed to trigger.
+    - cron: "23 * * * *"
   workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      # WHY: Trigger immediate market snapshot/writ refresh when the workflow or sync pipeline changes without running on unrelated Lua UI commits.
+      - ".github/workflows/market-sync.yml"
+      - "Sync/sync.mjs"
 
 permissions:
   contents: write
@@ -26,7 +33,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mkdir -p Sync/history Sync/out
-          gh release download market-data --pattern "history-*.json.gz" --dir Sync/history || echo "No prior history release found; starting fresh."
+          gh release download market-data --pattern "history-*.json.gz" --pattern "writ-index-*.json.gz" --dir Sync/history || echo "No prior history/writ index release found; starting fresh."
 
       - name: Fetch Blizzard Forever AH & build snapshots
         env:

@@ -41,6 +41,14 @@ local function MarkOwned(obj)
     return obj
 end
 
+local function SafeBool(val)
+    -- WHY: Guard Economy:IsSecret before testing boolean truthiness or equality so a Secret boolean from WoW 16001 AH/UI APIs never throws.
+    if Economy:IsSecret(val) then
+        return false
+    end
+    return val == true
+end
+
 local function CreateText(parent, fontPath, size, r, g, b, justifyH, layer)
     local uiKit = GetUIKit()
     local theme = GetTheme()
@@ -308,9 +316,7 @@ local function CreateAuditRow(parent, rowWidth, rowHeight, index)
     deltaFS:SetWidth(cols.DeltaWidth)
     row.deltaFS = deltaFS
 
-    row:SetScript("OnEnter", function(selfRow)
-        local hover = Config.Colors.RowHoverBg
-        uiKit:SetSolidColor(selfRow.bgTex, hover.r, hover.g, hover.b, hover.a)
+    local function ShowRowTooltip(selfRow)
         if selfRow.rowData and selfRow.rowData.itemLink and _G.GameTooltip then
             if Economy.TooltipAppraisal and Economy.TooltipAppraisal.SetExplicitContext then
                 Economy.TooltipAppraisal:SetExplicitContext(_G.GameTooltip, selfRow.rowData.itemID, selfRow.rowData.count, false)
@@ -322,6 +328,15 @@ local function CreateAuditRow(parent, rowWidth, rowHeight, index)
                 Economy.TooltipAppraisal:RefreshTooltip(_G.GameTooltip)
             end
         end
+    end
+
+    -- WHY: Expose Blizzard's standard owner.UpdateTooltip contract so Shift press/release refreshes /econ row tooltips on Frame 0.
+    row.UpdateTooltip = ShowRowTooltip
+
+    row:SetScript("OnEnter", function(selfRow)
+        local hover = Config.Colors.RowHoverBg
+        uiKit:SetSolidColor(selfRow.bgTex, hover.r, hover.g, hover.b, hover.a)
+        ShowRowTooltip(selfRow)
     end)
     row:SetScript("OnLeave", function(selfRow)
         local b = selfRow.baseBg
@@ -334,10 +349,17 @@ local function CreateAuditRow(parent, rowWidth, rowHeight, index)
         end
     end)
     row:SetScript("OnClick", function(selfRow)
-        if selfRow.rowData and selfRow.rowData.itemLink and IsShiftKeyDown and IsShiftKeyDown() then
-            if type(ChatEdit_InsertLink) == "function" then
+        if not selfRow.rowData then
+            return
+        end
+        if IsShiftKeyDown and IsShiftKeyDown() then
+            if selfRow.rowData.itemLink and type(ChatEdit_InsertLink) == "function" then
                 pcall(ChatEdit_InsertLink, selfRow.rowData.itemLink)
             end
+            return
+        end
+        if selfRow.rowData.itemID and Economy.MarketChartTab and Economy.MarketChartTab.OpenForItem then
+            Economy.MarketChartTab:OpenForItem(selfRow.rowData.itemID)
         end
     end)
 
@@ -826,16 +848,125 @@ function TerminalWindow:BuildWindow()
         TerminalWindow:Hide()
     end)
 
-    local rescanBtn = CreateStyledButton(header, uiCfg.HeaderRescanWidth, uiCfg.HeaderButtonHeight, "Rescan", uiCfg.SmallFontSize)
+    local rescanBtn = CreateStyledButton(header, uiCfg.HeaderRescanWidth, uiCfg.HeaderButtonHeight, uiCfg.RefreshButtonLabel, uiCfg.SmallFontSize)
     rescanBtn:SetPoint("RIGHT", closeBtn, "LEFT", -uiCfg.Gap, 0)
-    rescanBtn:SetScript("OnClick", function()
+    rescanBtn.refreshSeq = 0
+    rescanBtn:SetScript("OnClick", function(selfBtn)
         Economy.InventoryService:ScanAllAvailable(false)
+        selfBtn.refreshSeq = selfBtn.refreshSeq + 1
+        local seq = selfBtn.refreshSeq
+        selfBtn.labelFS:SetText(uiCfg.RefreshDoneLabel)
+        if type(C_Timer) == "table" and type(C_Timer.After) == "function" then
+            C_Timer.After(uiCfg.RefreshFeedbackSec, function()
+                if selfBtn.refreshSeq == seq and selfBtn.labelFS then
+                    selfBtn.labelFS:SetText(uiCfg.RefreshButtonLabel)
+                end
+            end)
+        end
     end)
+    rescanBtn:HookScript("OnEnter", function(selfBtn)
+        if _G.GameTooltip then
+            _G.GameTooltip:SetOwner(selfBtn, "ANCHOR_BOTTOM")
+            _G.GameTooltip:AddLine("Refresh Inventory", 1, 1, 1)
+            _G.GameTooltip:AddLine("Recalculates bags, open bank, and gold. Market prices update automatically on login or /reload.", 0.75, 0.80, 0.88, true)
+            _G.GameTooltip:Show()
+        end
+    end)
+    rescanBtn:HookScript("OnLeave", function(selfBtn)
+        if _G.GameTooltip and _G.GameTooltip:IsOwned(selfBtn) then
+            _G.GameTooltip:Hide()
+        end
+    end)
+
+    local scanAHBtn = CreateStyledButton(header, uiCfg.HeaderScanAHWidth, uiCfg.HeaderButtonHeight, uiCfg.ScanAHButtonLabel, uiCfg.SmallFontSize)
+    scanAHBtn:SetPoint("RIGHT", rescanBtn, "LEFT", -uiCfg.Gap, 0)
+    scanAHBtn.scanDoneSeq = 0
+    scanAHBtn.flashDone = false
+    scanAHBtn.SetActiveState = function()
+        TerminalWindow:UpdateScanAHButton()
+    end
+    scanAHBtn:SetScript("OnClick", function()
+        local svc = Economy.AuctionScanService
+        if not svc or type(svc.StartScan) ~= "function" then
+            return
+        end
+        local ok, errMsg = svc:StartScan()
+        if not ok and errMsg then
+            Economy:Print(errMsg)
+        end
+        TerminalWindow:UpdateScanAHButton()
+    end)
+    scanAHBtn:HookScript("OnEnter", function(selfBtn)
+        if not _G.GameTooltip or Economy:IsForbiddenFrame(_G.GameTooltip) then
+            return
+        end
+        if InCombatLockdown and InCombatLockdown() then
+            -- WHY: Never call GameTooltip:Show() from addon code during InCombatLockdown() so GameTooltip sizing is never tainted in combat.
+            return
+        end
+        local svc = Economy.AuctionScanService
+        local isOpen = (svc and type(svc.IsAuctionHouseOpen) == "function") and SafeBool(svc:IsAuctionHouseOpen()) or false
+        local isScanning = (svc and type(svc.IsScanning) == "function") and SafeBool(svc:IsScanning()) or false
+        local isBrowse = (svc and type(svc.IsBrowseMode) == "function") and SafeBool(svc:IsBrowseMode()) or false
+
+        -- WHY: Guard numeric AH scan stats with SafeNumber before comparisons, arithmetic, or string.format in WoW 16001.
+        local progress = (svc and type(svc.GetScanProgress) == "function") and Economy:SafeNumber(svc:GetScanProgress(), 0) or 0
+        local count = (svc and type(svc.GetScannedItemCount) == "function") and Economy:SafeNumber(svc:GetScannedItemCount(), 0) or 0
+        local cdRem = (svc and type(svc.GetCooldownRemaining) == "function") and Economy:SafeNumber(svc:GetCooldownRemaining(), 0) or 0
+        local liveTs = nil
+        if svc and type(svc.GetLastScanTimestamp) == "function" then
+            liveTs = Economy:SafeNumber(svc:GetLastScanTimestamp(), nil)
+        end
+
+        local cPrimary = Config.Colors.TextPrimary
+        local cMuted = Config.Colors.TextMuted
+        local cOnline = Config.Colors.StatusOnline
+        local cWarn = Config.Colors.StatusWarn
+        local cDanger = Config.Colors.TextDanger
+
+        _G.GameTooltip:SetOwner(selfBtn, "ANCHOR_BOTTOM")
+        _G.GameTooltip:AddLine("Live Auction House Scan", cPrimary.r, cPrimary.g, cPrimary.b)
+        _G.GameTooltip:AddLine("Scans all current AH buyout prices directly in-game and updates prices immediately with no /reload required.", cMuted.r, cMuted.g, cMuted.b, true)
+
+        if isScanning then
+            local wholeCount = math.floor(count)
+            if progress > 0 then
+                _G.GameTooltip:AddLine(string.format("Status: Scanning AH listings (%d%%)...", progress), cWarn.r, cWarn.g, cWarn.b, true)
+            elseif wholeCount > 0 then
+                _G.GameTooltip:AddLine(string.format("Status: Scanning AH listings (%d items)...", wholeCount), cWarn.r, cWarn.g, cWarn.b, true)
+            else
+                _G.GameTooltip:AddLine("Status: Waiting for Auction House response...", cWarn.r, cWarn.g, cWarn.b, true)
+            end
+        elseif cdRem > 0 then
+            if isBrowse then
+                _G.GameTooltip:AddLine(string.format("Cooldown: %ds remaining.", cdRem), cWarn.r, cWarn.g, cWarn.b, true)
+            else
+                local mins = math.floor(cdRem / Config.Inventory.SecondsPerMinute)
+                local secs = cdRem % Config.Inventory.SecondsPerMinute
+                _G.GameTooltip:AddLine(string.format("Cooldown: %dm %ds remaining (Blizzard 15m full-scan limit).", mins, secs), cWarn.r, cWarn.g, cWarn.b, true)
+            end
+        elseif isOpen then
+            _G.GameTooltip:AddLine("Status: Auction House open — click to run full scan.", cOnline.r, cOnline.g, cOnline.b, true)
+        else
+            _G.GameTooltip:AddLine("Status: Open the Auction House window at an Auctioneer first.", cDanger.r, cDanger.g, cDanger.b, true)
+        end
+
+        if liveTs and liveTs > 0 then
+            _G.GameTooltip:AddLine("Last Live AH Scan: " .. Economy:FormatRelativeAge(liveTs), cMuted.r, cMuted.g, cMuted.b)
+        end
+        _G.GameTooltip:Show()
+    end)
+    scanAHBtn:HookScript("OnLeave", function(selfBtn)
+        if _G.GameTooltip and not Economy:IsForbiddenFrame(_G.GameTooltip) and _G.GameTooltip:IsOwned(selfBtn) then
+            _G.GameTooltip:Hide()
+        end
+    end)
+    win.scanAHBtn = scanAHBtn
 
     local statusPill = CreateFrame("Frame", nil, header)
     MarkOwned(statusPill)
     statusPill:SetSize(uiCfg.HeaderStatusMinWidth, uiCfg.HeaderStatusHeight)
-    statusPill:SetPoint("RIGHT", rescanBtn, "LEFT", -uiCfg.Gap, 0)
+    statusPill:SetPoint("RIGHT", scanAHBtn, "LEFT", -uiCfg.Gap, 0)
     statusPill:EnableMouse(true)
     uiKit:ApplyBackdrop(statusPill, Config.Colors.PillInactiveBg, theme.SlotBorderColor, uiCfg.CompactBorderThickness)
 
@@ -930,7 +1061,7 @@ function TerminalWindow:BuildWindow()
     footerLeftFS:SetPoint("LEFT", footer, "LEFT", uiCfg.Padding, 0)
     local footerRightFS = CreateText(footer, theme.FontPath, uiCfg.SmallFontSize, Config.Colors.TextMuted.r, Config.Colors.TextMuted.g, Config.Colors.TextMuted.b, "RIGHT")
     footerRightFS:SetPoint("RIGHT", footer, "RIGHT", -uiCfg.Padding, 0)
-    footerRightFS:SetText("Shift-Click item to link  ·  /econ")
+    footerRightFS:SetText("Click item to chart  ·  Shift-Click to link  ·  /econ")
     win.footerLeftFS = footerLeftFS
     win.footerRightFS = footerRightFS
 
@@ -986,6 +1117,88 @@ function TerminalWindow:BuildWindow()
     return win
 end
 
+function TerminalWindow:UpdateScanAHButton(scanState, progress, itemCount)
+    local win = self.frame
+    if not win or not win.scanAHBtn then
+        return
+    end
+    local btn = win.scanAHBtn
+    local uiKit = GetUIKit()
+    local theme = GetTheme()
+    local uiCfg = Config.UI
+    local colors = Config.Colors
+    local svc = Economy.AuctionScanService
+
+    local svcIsScanning = (svc and type(svc.IsScanning) == "function") and SafeBool(svc:IsScanning()) or false
+    local isScanning = (not Economy:IsSecret(scanState) and scanState == "scanning") or svcIsScanning
+    local isOpen = (svc and type(svc.IsAuctionHouseOpen) == "function") and SafeBool(svc:IsAuctionHouseOpen()) or false
+
+    local pct = Economy:SafeNumber(progress, nil)
+    if pct == nil then
+        -- WHY: Guard GetScanProgress() with SafeNumber before numeric comparisons or string.format in WoW 16001.
+        if svc and type(svc.GetScanProgress) == "function" then
+            pct = Economy:SafeNumber(svc:GetScanProgress(), 0)
+        else
+            pct = 0
+        end
+    end
+
+    local count = Economy:SafeNumber(itemCount, nil)
+    if count == nil then
+        -- WHY: Guard both callback itemCount and GetScannedItemCount() with SafeNumber before numeric comparisons or string.format in WoW 16001.
+        if svc and type(svc.GetScannedItemCount) == "function" then
+            count = Economy:SafeNumber(svc:GetScannedItemCount(), 0)
+        else
+            count = 0
+        end
+    end
+
+    if not Economy:IsSecret(scanState) and scanState == "done" then
+        btn.flashDone = true
+        btn.scanDoneSeq = (btn.scanDoneSeq or 0) + 1
+        local seq = btn.scanDoneSeq
+        if type(C_Timer) == "table" and type(C_Timer.After) == "function" then
+            C_Timer.After(uiCfg.RefreshFeedbackSec, function()
+                if btn.scanDoneSeq == seq then
+                    btn.flashDone = false
+                    TerminalWindow:UpdateScanAHButton()
+                end
+            end)
+        end
+    elseif isScanning then
+        btn.flashDone = false
+    end
+
+    if isScanning then
+        btn.isActive = true
+        uiKit:ApplyBackdrop(btn, colors.PillActiveBg, colors.PillActiveBorder, uiCfg.CompactBorderThickness)
+        local wholeCount = math.floor(count)
+        if pct > 0 then
+            btn.labelFS:SetText(string.format(uiCfg.ScanAHProgressFmt, pct))
+        elseif wholeCount > 0 and not Economy:IsSecret(uiCfg.ScanAHCountFmt) and type(uiCfg.ScanAHCountFmt) == "string" then
+            btn.labelFS:SetText(string.format(uiCfg.ScanAHCountFmt, wholeCount))
+        else
+            btn.labelFS:SetText(uiCfg.ScanAHWaitingLabel)
+        end
+        btn.labelFS:SetTextColor(colors.StatusWarn.r, colors.StatusWarn.g, colors.StatusWarn.b, 1)
+    elseif btn.flashDone then
+        btn.isActive = true
+        uiKit:ApplyBackdrop(btn, colors.PillActiveBg, colors.StatusOnline, uiCfg.CompactBorderThickness)
+        btn.labelFS:SetText(uiCfg.ScanAHDoneLabel)
+        btn.labelFS:SetTextColor(colors.StatusOnline.r, colors.StatusOnline.g, colors.StatusOnline.b, 1)
+    elseif isOpen then
+        btn.isActive = true
+        uiKit:ApplyBackdrop(btn, colors.PillActiveBg, colors.PillActiveBorder, uiCfg.CompactBorderThickness)
+        btn.labelFS:SetText(uiCfg.ScanAHButtonLabel)
+        btn.labelFS:SetTextColor(theme.Accents.Cyan.r, theme.Accents.Cyan.g, theme.Accents.Cyan.b, 1)
+    else
+        btn.isActive = false
+        uiKit:ApplyBackdrop(btn, colors.PillInactiveBg, theme.SlotBorderColor, uiCfg.CompactBorderThickness)
+        btn.labelFS:SetText(uiCfg.ScanAHButtonLabel)
+        btn.labelFS:SetTextColor(colors.TextMuted.r, colors.TextMuted.g, colors.TextMuted.b, 1)
+    end
+end
+
 function TerminalWindow:Refresh()
     if not self.frame or not self.frame:IsShown() then
         return
@@ -994,13 +1207,14 @@ function TerminalWindow:Refresh()
     local uiCfg = Config.UI
     local db = Economy:GetDB()
 
-    -- Header status pill
+    -- Header status pill & Scan AH button
     local status = Economy.PriceService:GetProviderStatus()
     local sc = Config.Colors[status.colorKey] or Config.Colors.StatusOffline
     uiKit:SetSolidColor(self.frame.statusDot, sc.r, sc.g, sc.b, sc.a)
     self.frame.statusFS:SetText(status.label)
     local pillW = math.max(uiCfg.HeaderStatusMinWidth, (self.frame.statusFS:GetStringWidth() or 60) + 26)
     self.frame.statusPill:SetWidth(pillW)
+    self:UpdateScanAHButton()
 
     -- Scope buttons
     SetPillActiveStyle(self.frame.charScopeBtn, db.settings.scope == "character")
@@ -1067,4 +1281,10 @@ function TerminalWindow:Init()
     Economy:RegisterCallback("INVENTORY_UPDATED", OnDataChanged)
     Economy:RegisterCallback("SETTINGS_UPDATED", OnDataChanged)
     Economy:RegisterCallback("PROVIDERS_UPDATED", OnDataChanged)
+    Economy:RegisterCallback("AH_SCAN_STATE_CHANGED", function(scanState, progress, itemCount)
+        TerminalWindow:UpdateScanAHButton(scanState, progress, itemCount)
+        if not Economy:IsSecret(scanState) and scanState ~= "scanning" then
+            OnDataChanged()
+        end
+    end)
 end

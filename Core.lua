@@ -11,8 +11,27 @@ PGS_Economy = addonTable or PGS_Economy or {}
 local Economy = PGS_Economy
 local Config = Economy.Config
 
-if type(Config) ~= "table" or type(Config.General) ~= "table" or type(Config.Valuation) ~= "table" then
-    error("[PGS_Economy] Missing required PGS_Economy.Config table.", 2)
+if type(Config) ~= "table"
+    or type(Config.General) ~= "table"
+    or type(Config.Valuation) ~= "table"
+    or type(Config.Inventory) ~= "table"
+    or type(Config.Inventory.CopperPerGold) ~= "number"
+    or Config.Inventory.CopperPerGold <= 0
+    or type(Config.Inventory.CopperPerSilver) ~= "number"
+    or Config.Inventory.CopperPerSilver <= 0
+    or type(Config.Tooltip) ~= "table"
+    or type(Config.Tooltip.CoinIcons) ~= "table"
+    or type(Config.Tooltip.CoinIcons.Gold) ~= "string"
+    or Config.Tooltip.CoinIcons.Gold == ""
+    or type(Config.Tooltip.CoinIcons.Silver) ~= "string"
+    or Config.Tooltip.CoinIcons.Silver == ""
+    or type(Config.Tooltip.CoinIcons.Copper) ~= "string"
+    or Config.Tooltip.CoinIcons.Copper == ""
+    or type(Config.Tooltip.CoinIconSize) ~= "number"
+    or type(Config.Tooltip.CoinIconOffsetX) ~= "number"
+    or type(Config.Tooltip.CoinIconOffsetY) ~= "number"
+then
+    error("[PGS_Economy] Missing required PGS_Economy.Config table or Tooltip.CoinIcons settings.", 2)
 end
 
 -- ============================================================================
@@ -72,51 +91,92 @@ end
 -- ============================================================================
 -- 3. Money & Relative Age Formatters
 -- ============================================================================
+local function FormatWithCommas(amount)
+    -- WHY: Guard IsSecret before type() or numeric operations even on local formatters in WoW 16001.
+    if Economy:IsSecret(amount) or type(amount) ~= "number" then
+        return "0"
+    end
+    local n = math.floor(amount)
+    local str = string.format("%.0f", n)
+    if n > -1000 and n < 1000 then
+        return str
+    end
+    while true do
+        local formatted, replacements = string.gsub(str, "^(-?%d+)(%d%d%d)", "%1,%2")
+        str = formatted
+        if replacements == 0 then
+            break
+        end
+    end
+    return str
+end
+
+local function BuildCoinTag(iconPath)
+    local tipCfg = Config.Tooltip
+    if type(tipCfg) ~= "table"
+        or type(iconPath) ~= "string"
+        or iconPath == ""
+        or type(tipCfg.CoinIconSize) ~= "number"
+        or type(tipCfg.CoinIconOffsetX) ~= "number"
+        or type(tipCfg.CoinIconOffsetY) ~= "number"
+    then
+        error("[PGS_Economy] Invalid Config.Tooltip coin icon configuration.", 2)
+    end
+    return string.format(
+        "|T%s:%d:%d:%d:%d|t",
+        iconPath,
+        tipCfg.CoinIconSize,
+        tipCfg.CoinIconSize,
+        tipCfg.CoinIconOffsetX,
+        tipCfg.CoinIconOffsetY
+    )
+end
+
 function Economy:FormatMoney(copper, compactGold)
+    -- WHY: Guard Secret Values via SafeNumber before numeric abs/floor/division in WoW 16001.
     local safeCopper = self:SafeNumber(copper, nil)
-    if safeCopper == nil then
+    if safeCopper == nil or safeCopper ~= safeCopper or math.abs(safeCopper) == math.huge then
         return "|cff888888--|r"
     end
     local absCopper = math.floor(math.abs(safeCopper) + 0.5)
     local invCfg = Config.Inventory
     local cpg = invCfg.CopperPerGold
     local cps = invCfg.CopperPerSilver
+    local icons = Config.Tooltip.CoinIcons
+    if type(icons) ~= "table" then
+        error("[PGS_Economy] Missing required Config.Tooltip.CoinIcons table.", 2)
+    end
+
+    -- WHY: Use Blizzard inline |T...|t coin textures directly instead of GetCoinTextureString, which is
+    -- unavailable as a global in WoW Forever 16001; omit |c...|r digit wrappers so neutral rows keep crisp
+    -- white digits with coin icons AND parent color spans (e.g. "Best Option: Auction (+33s 24c net)" or
+    -- "Cost / 100 Rep") are not prematurely reset by nested |r terminators.
+    local goldTag = BuildCoinTag(icons.Gold)
+    local silverTag = BuildCoinTag(icons.Silver)
+    local copperTag = BuildCoinTag(icons.Copper)
 
     if compactGold and absCopper >= cpg then
         local wholeGold = math.floor(absCopper / cpg)
         local remSilver = math.floor((absCopper % cpg) / cps)
-        local gHex = self:ColorToHex(Config.Colors.GoldCoinText)
-        local sHex = self:ColorToHex(Config.Colors.SilverCoinText)
         if remSilver > 0 and wholeGold < 100 then
-            return string.format("%s%dg|r %s%ds|r", gHex, wholeGold, sHex, remSilver)
+            return FormatWithCommas(wholeGold) .. goldTag .. " " .. tostring(remSilver) .. silverTag
         end
-        return string.format("%s%dg|r", gHex, wholeGold)
-    end
-
-    if absCopper > 0 and type(GetCoinTextureString) == "function" then
-        local okCoin, coinStr = pcall(GetCoinTextureString, absCopper, Config.Tooltip.CoinIconSize)
-        -- WHY: Guard GetCoinTextureString output with IsSecret before truthiness or string emptiness checks.
-        if okCoin and not self:IsSecret(coinStr) and type(coinStr) == "string" and coinStr ~= "" then
-            return coinStr
-        end
+        return FormatWithCommas(wholeGold) .. goldTag
     end
 
     local g = math.floor(absCopper / cpg)
     local s = math.floor((absCopper % cpg) / cps)
     local c = absCopper % cps
-    local gHex = self:ColorToHex(Config.Colors.GoldCoinText)
-    local sHex = self:ColorToHex(Config.Colors.SilverCoinText)
-    local cHex = self:ColorToHex(Config.Colors.CopperCoinText)
 
     local parts = {}
     if g > 0 then
-        parts[#parts + 1] = string.format("%s%dg|r", gHex, g)
+        parts[#parts + 1] = FormatWithCommas(g) .. goldTag
     end
     if s > 0 or (g > 0 and c > 0) then
-        parts[#parts + 1] = string.format("%s%ds|r", sHex, s)
+        parts[#parts + 1] = tostring(s) .. silverTag
     end
     if c > 0 or #parts == 0 then
-        parts[#parts + 1] = string.format("%s%dc|r", cHex, c)
+        parts[#parts + 1] = tostring(c) .. copperTag
     end
     return table.concat(parts, " ")
 end
@@ -204,6 +264,28 @@ function Economy:InitializeDB()
         else
             s.minAuctionProfitCopper = math.floor(safeThresh)
         end
+    end
+    if db.liveScan ~= nil then
+        -- WHY: Preserve valid PGS_EconomyDB.liveScan table across reloads while discarding secret or malformed entries in WoW 16001.
+        if self:IsSecret(db.liveScan) or type(db.liveScan) ~= "table" then
+            db.liveScan = nil
+        else
+            local liveTs = self:SafeNumber(db.liveScan.updatedAt, nil)
+            if self:IsSecret(db.liveScan.items) or type(db.liveScan.items) ~= "table" or not liveTs or liveTs <= 0 then
+                db.liveScan = nil
+            end
+        end
+    end
+    -- WHY: Preserve persistent PGS_EconomyDB.writCache across reloads while guarding against secret/malformed entries in WoW 16001.
+    if self:IsSecret(db.writCache) or type(db.writCache) ~= "table" then
+        db.writCache = {}
+    end
+    if self:IsSecret(db.writCache.byName) or type(db.writCache.byName) ~= "table" then
+        db.writCache.byName = {}
+    end
+    -- WHY: Preserve persistent PGS_EconomyDB.writCache.nameToID (lowercase itemName -> itemID) across reloads while guarding against secret/malformed entries in WoW 16001.
+    if self:IsSecret(db.writCache.nameToID) or type(db.writCache.nameToID) ~= "table" then
+        db.writCache.nameToID = {}
     end
     return db
 end
@@ -340,6 +422,20 @@ function Economy:HandleSlashCommand(rawInput)
         return
     end
 
+    if cmd == "ahscan" then
+        if self.AuctionScanService and self.AuctionScanService.StartScan then
+            local ok, errMsg = self.AuctionScanService:StartScan()
+            if not ok then
+                self:Print(errMsg or "Unable to start Auction House scan.")
+            else
+                self:Print("Auction House full scan started...")
+            end
+        else
+            self:Print("AuctionScanService is not available.")
+        end
+        return
+    end
+
     if cmd == "status" then
         local status = self.PriceService and self.PriceService:GetProviderStatus()
         local statusLabel = status and status.detail or "Unavailable"
@@ -386,7 +482,7 @@ function Economy:HandleSlashCommand(rawInput)
         return
     end
 
-    self:Print("Commands: |cffffd700/econ|r (toggle), |cffffd700/econ scan|r, |cffffd700/econ status|r, |cffffd700/econ threshold <silver>|r, |cffffd700/econ reset|r")
+    self:Print("Commands: |cffffd700/econ|r (toggle), |cffffd700/econ scan|r, |cffffd700/econ ahscan|r, |cffffd700/econ status|r, |cffffd700/econ threshold <silver>|r, |cffffd700/econ reset|r")
 end
 
 local function RegisterSlashCommands()
@@ -416,6 +512,9 @@ bootFrame:SetScript("OnEvent", function(_, event, arg1)
         Economy:AssertPGSDependency()
         Economy:InitializeDB()
         RegisterSlashCommands()
+        if Economy.AuctionScanService and Economy.AuctionScanService.Init then
+            Economy.AuctionScanService:Init()
+        end
         if Economy.PriceService and Economy.PriceService.Init then
             Economy.PriceService:Init()
         end
@@ -427,6 +526,9 @@ bootFrame:SetScript("OnEvent", function(_, event, arg1)
         end
         if Economy.TerminalWindow and Economy.TerminalWindow.Init then
             Economy.TerminalWindow:Init()
+        end
+        if Economy.MarketChartTab and Economy.MarketChartTab.Init then
+            Economy.MarketChartTab:Init()
         end
     elseif event == "PLAYER_REGEN_ENABLED" then
         FlushPostCombatQueue()

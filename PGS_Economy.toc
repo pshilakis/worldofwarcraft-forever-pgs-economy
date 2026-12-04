@@ -10,7 +10,10 @@
 Config.lua
 Core.lua
 Data\MarketSnapshot.lua
+Services\AuctionScanService.lua
 Services\PriceService.lua
 Services\InventoryService.lua
 UI\TooltipAppraisal.lua
+UI\CandlestickCanvas.lua
 UI\TerminalWindow.lua
+UI\MarketChartTab.lua
