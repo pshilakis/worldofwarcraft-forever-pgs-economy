@@ -21,7 +21,8 @@ local isModifierRefreshing = false
 local DIVIDER_KEYS = { "econDividerTex", "writDividerTex", "detailsDividerTex" }
 
 local function GetState(tip)
-    if not tip then
+    -- WHY: Check Economy:IsSecret(tip) BEFORE truthiness or using tip as a weak table key in WoW 16001.
+    if Economy:IsSecret(tip) or not tip then
         return nil
     end
     local st = tipState[tip]
@@ -70,15 +71,16 @@ local function TooltipAlreadyHasAppraisal(tip)
     if safeLines > Config.Tooltip.MaxScanLines then
         safeLines = Config.Tooltip.MaxScanLines
     end
-    local bestLabel = Config.Tooltip.BestOptionLabel
-    local econLabel = Config.Tooltip.EconomySectionLabel
-    local writLabel = Config.Tooltip.WritSectionLabel
+    local bestLabel = Economy:SafeString(Config.Tooltip.BestOptionLabel, nil)
+    local econLabel = Economy:SafeString(Config.Tooltip.EconomySectionLabel, nil)
+    local writLabel = Economy:SafeString(Config.Tooltip.WritSectionLabel, nil)
+    local totalZeroLabel = Economy:SafeString(Config.Tooltip.TotalZeroOwnedLabel, nil)
     for i = 1, safeLines do
         local leftFS = _G[safeName .. "TextLeft" .. i]
         if leftFS and type(leftFS.GetText) == "function" then
             local okT, text = pcall(leftFS.GetText, leftFS)
             local safeText = okT and Economy:SafeString(text, nil) or nil
-            if safeText == bestLabel or safeText == econLabel or (writLabel and safeText == writLabel) then
+            if safeText and (safeText == econLabel or safeText == writLabel or safeText == totalZeroLabel or safeText == bestLabel) then
                 return true
             end
         end
@@ -86,18 +88,43 @@ local function TooltipAlreadyHasAppraisal(tip)
     return false
 end
 
-local function StyleTooltipLineFont(fs, fontSize)
-    if not fs or type(fs.SetFont) ~= "function" then
+local function TrackResizedFontString(st, fs, fontSize)
+    -- WHY: Check Economy:IsSecret BEFORE truthiness, comparisons, or table indexing in WoW 16001.
+    if Economy:IsSecret(st) or not st or Economy:IsSecret(fs) or not fs then
+        return
+    end
+    local safeSize = Economy:SafeNumber(fontSize, nil)
+    if safeSize == nil or safeSize == Config.Tooltip.BodyFontSize then
+        return
+    end
+    local list = st.resizedFontStrings
+    if not list then
+        list = {}
+        st.resizedFontStrings = list
+    end
+    for i = 1, #list do
+        if list[i] == fs then
+            return
+        end
+    end
+    list[#list + 1] = fs
+end
+
+local function StyleTooltipLineFont(fs, fontSize, st)
+    -- WHY: Check Economy:IsSecret(fs) BEFORE truthiness, type(), IsForbiddenFrame(), or SetFont() in WoW 16001.
+    if Economy:IsSecret(fs) or not fs or (type(fs) ~= "table" and type(fs) ~= "userdata") or Economy:IsForbiddenFrame(fs) or type(fs.SetFont) ~= "function" then
         return
     end
     local theme = _G.PGS.Config.Theme
-    pcall(fs.SetFont, fs, theme.FontPath, fontSize or Config.Tooltip.BodyFontSize, "")
+    local safeSize = Economy:SafeNumber(fontSize, nil)
+    pcall(fs.SetFont, fs, theme.FontPath, safeSize or Config.Tooltip.BodyFontSize, "")
     if fs.SetShadowOffset then
         pcall(fs.SetShadowOffset, fs, 1, -1)
     end
     if fs.SetShadowColor then
         pcall(fs.SetShadowColor, fs, 0, 0, 0, 1)
     end
+    TrackResizedFontString(st, fs, safeSize)
 end
 
 local function AppendSingleLineStyled(tip, safeTipName, text, r, g, b, fontSize)
@@ -107,7 +134,7 @@ local function AppendSingleLineStyled(tip, safeTipName, text, r, g, b, fontSize)
     local safeIdx = okNum and Economy:SafeNumber(numLines, nil) or nil
     if safeTipName and safeIdx then
         local leftFS = _G[safeTipName .. "TextLeft" .. safeIdx]
-        StyleTooltipLineFont(leftFS, fontSize)
+        StyleTooltipLineFont(leftFS, fontSize, GetState(tip))
         return leftFS
     end
     return nil
@@ -119,10 +146,11 @@ local function AppendDoubleLineStyled(tip, safeTipName, leftText, rightText, lr,
     -- WHY: Guard NumLines() with SafeNumber before indexing _G tooltip FontStrings in WoW 16001.
     local safeIdx = okNum and Economy:SafeNumber(numLines, nil) or nil
     if safeTipName and safeIdx then
+        local st = GetState(tip)
         local leftFS = _G[safeTipName .. "TextLeft" .. safeIdx]
         local rightFS = _G[safeTipName .. "TextRight" .. safeIdx]
-        StyleTooltipLineFont(leftFS, fontSize)
-        StyleTooltipLineFont(rightFS, fontSize)
+        StyleTooltipLineFont(leftFS, fontSize, st)
+        StyleTooltipLineFont(rightFS, fontSize, st)
         return leftFS, rightFS
     end
     return nil, nil
@@ -201,98 +229,86 @@ local function FormatLatestScanText(eval)
     return string.format("%s (%s)", ageText, sourceLabel)
 end
 
+local function SafeTooltipString(tipCfg, key, defaultVal)
+    -- WHY: Guard Config.Tooltip string lookups with SafeString/IsSecret so missing keys during load order cannot error in string.format.
+    if type(tipCfg) ~= "table" or key == nil then
+        return defaultVal
+    end
+    return Economy:SafeString(tipCfg[key], nil) or defaultVal
+end
+
 local function BuildAppraisalLines(eval, ownedTotal, shiftHeld)
     local tipCfg = Config.Tooltip
     local colors = Config.Colors
-    local count = eval.count or 1
 
-    if eval.verdict == "SOULBOUND" and (eval.vendorTotal or 0) <= 0 then
+    local vendorUnit = Economy:SafeNumber(eval.vendorUnit, 0) or 0
+    local vendorTotal = Economy:SafeNumber(eval.vendorTotal, 0) or 0
+    local marketUnit = Economy:SafeNumber(eval.marketUnit, nil)
+
+    if eval.verdict == "SOULBOUND" and vendorTotal <= 0 then
         return nil
     end
 
-    local sep = tipCfg.SeparatorHex .. " / |r"
-    local showOwnedSummary = (count == 1) and (ownedTotal > 1)
-    local vendorLeft = tipCfg.VendorLabel
-    local auctionLeft = tipCfg.AuctionLabel
-    if count > 1 then
-        vendorLeft = string.format("Vendor (1 / x%d):", count)
-        auctionLeft = string.format("Auction (1 / x%d):", count)
-    elseif showOwnedSummary then
-        vendorLeft = string.format("Vendor (1 / %d owned):", ownedTotal)
-        auctionLeft = string.format("Auction (1 / %d owned):", ownedTotal)
-    end
+    local sepHex = SafeTooltipString(tipCfg, "SeparatorHex", "|cff8f99a8")
+    local noVendorText = SafeTooltipString(tipCfg, "NoVendorText", "Unsellable")
+    local noAuctionText = SafeTooltipString(tipCfg, "NoAuctionText", "No AH data")
+    local soulboundText = SafeTooltipString(tipCfg, "SoulboundText", "Soulbound")
 
-    local vendorUnit = eval.vendorUnit or 0
-    local vendorRight
-    if vendorUnit > 0 then
-        if count > 1 then
-            vendorRight = Economy:FormatMoney(vendorUnit) .. sep .. Economy:FormatMoney(eval.vendorTotal or (vendorUnit * count))
-        elseif showOwnedSummary then
-            vendorRight = Economy:FormatMoney(vendorUnit) .. sep .. Economy:FormatMoney(vendorUnit * ownedTotal)
-        else
-            vendorRight = Economy:FormatMoney(vendorUnit)
-        end
-    else
-        vendorRight = tipCfg.SeparatorHex .. tipCfg.NoVendorText .. "|r"
-    end
+    -- Row 1: Vendor (always single-item 1x price)
+    local vendorLeft = SafeTooltipString(tipCfg, "VendorLabel", "Vendor:")
+    local vendorRight = (vendorUnit > 0)
+        and Economy:FormatMoney(vendorUnit)
+        or (sepHex .. noVendorText .. "|r")
 
+    -- Row 2: Auction (always single-item 1x price)
+    local auctionLeft = SafeTooltipString(tipCfg, "AuctionLabel", "Auction:")
     local auctionRight
     if eval.verdict == "SOULBOUND" then
-        auctionRight = tipCfg.SeparatorHex .. tipCfg.SoulboundText .. "|r"
-    elseif eval.marketUnit and eval.marketUnit > 0 then
-        if count > 1 then
-            auctionRight = Economy:FormatMoney(eval.marketUnit) .. sep .. Economy:FormatMoney(eval.marketUnit * count)
-        elseif showOwnedSummary then
-            auctionRight = Economy:FormatMoney(eval.marketUnit) .. sep .. Economy:FormatMoney(eval.marketUnit * ownedTotal)
-        else
-            auctionRight = Economy:FormatMoney(eval.marketUnit)
-        end
+        auctionRight = sepHex .. soulboundText .. "|r"
+    elseif marketUnit and marketUnit > 0 then
+        auctionRight = Economy:FormatMoney(marketUnit)
     else
-        auctionRight = tipCfg.SeparatorHex .. tipCfg.NoAuctionText .. "|r"
+        auctionRight = sepHex .. noAuctionText .. "|r"
     end
 
-    local bestRight
-    local bestColor = colors.NoData
-    if eval.verdict == "AUCTION" then
-        bestColor = colors.Auction
-        local hex = Economy:ColorToHex(colors.Auction)
-        bestRight = string.format("%sAuction (+%s net)|r", hex, Economy:FormatMoney(eval.deltaOverVendor))
-    elseif eval.verdict == "STACK" then
-        bestColor = colors.StackKeep
-        local hex = Economy:ColorToHex(colors.StackKeep)
-        if count > 1 then
-            bestRight = string.format("%sSave for AH (+%s net)|r", hex, Economy:FormatMoney(eval.deltaOverVendor))
+    -- Row 3: Total owned inventory value (or 0 owned best-channel hint)
+    local totalOwnedFmt = SafeTooltipString(tipCfg, "TotalOwnedLabelFmt", "Total (x%d):")
+    local totalZeroLabel = SafeTooltipString(tipCfg, "TotalZeroOwnedLabel", "Total (0 owned):")
+    local auctionTag = SafeTooltipString(tipCfg, "TotalAuctionTag", "(AH)")
+    local vendorTag = SafeTooltipString(tipCfg, "TotalVendorTag", "(Vendor)")
+    local zeroAuctionText = SafeTooltipString(tipCfg, "TotalZeroAuctionText", "-- (AH best)")
+    local zeroVendorText = SafeTooltipString(tipCfg, "TotalZeroVendorText", "-- (Vendor best)")
+    local zeroNoDataText = SafeTooltipString(tipCfg, "TotalZeroNoDataText", "--")
+
+    local qty = math.max(0, math.floor(Economy:SafeNumber(ownedTotal, 0) or 0))
+    local ahWins = (eval.verdict == "AUCTION" or eval.verdict == "STACK") and (marketUnit and marketUnit > 0)
+
+    local totalLeft
+    local totalRight
+    -- WHY: All Row 3 channel tags ((AH), (Vendor), No AH data, and zero-owned hints) intentionally use
+    -- uniform muted grey (Config.Colors.Soulbound) rather than varying by AUCTION/STACK/VENDOR/SOULBOUND verdict.
+    local totalColor = colors.Soulbound
+    local totalTagHex = Economy:ColorToHex(totalColor)
+    if qty > 0 then
+        totalLeft = string.format(totalOwnedFmt, qty)
+        -- WHY: Economy:FormatMoney wraps each denomination numeral in its own |c...|r span (matching PGS_Bags),
+        -- so wrap auctionTag/vendorTag with totalTagHex AFTER FormatMoney(...) so the tag renders in
+        -- uniform muted grey while keeping gold/silver/copper numeral colors intact.
+        if ahWins then
+            totalRight = string.format("%s %s%s|r", Economy:FormatMoney(marketUnit * qty), totalTagHex, auctionTag)
+        elseif eval.verdict == "SOULBOUND" or vendorUnit > 0 then
+            totalRight = string.format("%s %s%s|r", Economy:FormatMoney(vendorUnit * qty), totalTagHex, vendorTag)
         else
-            bestRight = string.format("%sSave for AH (+%s each)|r", hex, Economy:FormatMoney(eval.unitDelta))
+            totalRight = string.format("%s%s|r", totalTagHex, noAuctionText)
         end
-    elseif eval.verdict == "VENDOR" then
-        bestColor = colors.Vendor
-        local hex = Economy:ColorToHex(colors.Vendor)
-        if eval.marketUnit and eval.marketUnit > 0 then
-            local unitDelta = eval.unitDelta or 0
-            if unitDelta > 0 then
-                bestRight = string.format("%sVendor (AH only +%s)|r", hex, Economy:FormatMoney(eval.deltaOverVendor))
-            elseif unitDelta == 0 then
-                bestRight = string.format("%sVendor (breaks even)|r", hex)
-            else
-                bestRight = string.format("%sVendor (AH loses -%s)|r", hex, Economy:FormatMoney(math.abs(eval.deltaOverVendor or 0)))
-            end
-        else
-            bestRight = string.format("%sVendor (%s)|r", hex, Economy:FormatMoney(eval.vendorTotal or 0))
-        end
-    elseif eval.verdict == "SOULBOUND" then
-        bestColor = colors.Soulbound
-        local hex = Economy:ColorToHex(colors.Soulbound)
-        bestRight = string.format("%sVendor (%s)|r", hex, tipCfg.SoulboundText)
     else
-        if eval.isPoorQuality and (eval.vendorTotal or 0) > 0 then
-            bestColor = colors.Vendor
-            local hex = Economy:ColorToHex(colors.Vendor)
-            bestRight = string.format("%sVendor (%s)|r", hex, Economy:FormatMoney(eval.vendorTotal))
+        totalLeft = totalZeroLabel
+        if ahWins then
+            totalRight = string.format("%s%s|r", totalTagHex, zeroAuctionText)
+        elseif eval.verdict == "SOULBOUND" or vendorUnit > 0 then
+            totalRight = string.format("%s%s|r", totalTagHex, zeroVendorText)
         else
-            bestColor = colors.NoData
-            local hex = Economy:ColorToHex(colors.NoData)
-            bestRight = string.format("%s%s|r", hex, tipCfg.NoAuctionText)
+            totalRight = string.format("%s%s|r", totalTagHex, zeroNoDataText)
         end
     end
 
@@ -300,8 +316,8 @@ local function BuildAppraisalLines(eval, ownedTotal, shiftHeld)
     local afterFeesRight = nil
     local latestScanRight = nil
     if shiftHeld then
-        if eval.verdict ~= "SOULBOUND" and eval.marketUnit and eval.marketUnit > 0 then
-            minBuyoutRight = Economy:FormatMoney(eval.minBuyoutUnit or eval.marketUnit)
+        if eval.verdict ~= "SOULBOUND" and marketUnit and marketUnit > 0 then
+            minBuyoutRight = Economy:FormatMoney(eval.minBuyoutUnit or marketUnit)
             if eval.netAHUnit then
                 afterFeesRight = Economy:FormatMoney(eval.netAHUnit)
             end
@@ -314,11 +330,12 @@ local function BuildAppraisalLines(eval, ownedTotal, shiftHeld)
         vendorRight     = vendorRight,
         auctionLeft     = auctionLeft,
         auctionRight    = auctionRight,
+        totalLeft       = totalLeft,
+        totalRight      = totalRight,
+        totalColor      = totalColor,
         minBuyoutRight  = minBuyoutRight,
         afterFeesRight  = afterFeesRight,
         latestScanRight = latestScanRight,
-        bestRight       = bestRight,
-        bestColor       = bestColor,
     }
 end
 
@@ -435,7 +452,9 @@ local function BuildWritLines(writEval, shiftHeld)
                 costPerRepColor = colors.TextDanger
             end
             local repHex = Economy:ColorToHex(costPerRepColor)
-            costPerRepRight = string.format("%s%s|r %s(%d rep)|r", repHex, Economy:FormatMoney(costPer100Rep), sepHex, rep)
+            -- WHY: Economy:FormatMoney wraps each coin numeral in its own |c...|r span (matching PGS_Bags), so let
+            -- FormatMoney render coin numerals in gold/silver/copper while repHex wraps (%d rep) directly.
+            costPerRepRight = string.format("%s %s(%d rep)|r", Economy:FormatMoney(costPer100Rep), repHex, rep)
         elseif not qtyKnown then
             costPerRepRight = sepHex .. string.format("-- (%d rep · qty unknown)", rep) .. "|r"
         else
@@ -502,6 +521,34 @@ local function SafeReadBagItemContext(bag, slot)
     return 1, nil
 end
 
+local function GetLiveOwnedQuantity(itemID, itemLink)
+    local safeID = Economy:SafeNumber(itemID, nil)
+    local safeLink = Economy:SafeString(itemLink, nil)
+    local getCountFn = (type(C_Item) == "table" and type(C_Item.GetItemCount) == "function" and C_Item.GetItemCount)
+        or (type(GetItemCount) == "function" and GetItemCount)
+        or nil
+
+    local liveCount = 0
+    local validID = (safeID and safeID > 0) and safeID or nil
+    local queryArg = validID or ((safeLink and safeLink ~= "") and safeLink or nil)
+    if getCountFn and queryArg ~= nil then
+        local ok, rawCount = pcall(getCountFn, queryArg, true)
+        -- WHY: Live GetItemCount(..., true) includes bags, Reagent Bag, and Blizzard's bank count even before
+        -- InventoryService scans an unopened bank or debounced bag update; guard rawCount with SafeNumber/IsSecret
+        -- BEFORE truthiness or math in WoW 16001.
+        if ok then
+            liveCount = Economy:SafeNumber(rawCount, 0) or 0
+        end
+    end
+
+    local invCount = 0
+    if validID and Economy.InventoryService and type(Economy.InventoryService.GetOwnedQuantity) == "function" then
+        invCount = Economy:SafeNumber(Economy.InventoryService:GetOwnedQuantity(validID), 0) or 0
+    end
+
+    return math.max(0, math.floor(math.max(liveCount, invCount)))
+end
+
 local function AppendOrRefreshTooltip(tip)
     if not Config.Tooltip.Enabled or not IsAllowedTooltip(tip) then
         return
@@ -522,25 +569,37 @@ local function AppendOrRefreshTooltip(tip)
     local stackCount = 1
     local isBound = nil
 
-    if st and st.explicitContext and st.explicitContext.itemID and st.explicitContext.itemID == linkItemID then
+    local hasExplicitContext = (st and st.explicitContext and st.explicitContext.itemID and st.explicitContext.itemID == linkItemID) and true or false
+    local hasBagContext = (st and st.bagContext) and true or false
+    local hasItemContext = hasExplicitContext or hasBagContext
+    if hasExplicitContext then
         stackCount = st.explicitContext.count or 1
         isBound = st.explicitContext.isBound
-    elseif st and st.bagContext then
+    elseif hasBagContext then
         stackCount = st.bagContext.count or 1
         isBound = st.bagContext.isBound
     end
 
-    local eval = Economy.PriceService and Economy.PriceService:EvaluateItem(itemLink, nil, stackCount, isBound)
+    local ownedTotal = GetLiveOwnedQuantity(linkItemID, itemLink)
+    if hasItemContext then
+        ownedTotal = math.max(ownedTotal, stackCount)
+    end
+    local evalQty = (ownedTotal > 0) and ownedTotal or stackCount
+
+    local eval = Economy.PriceService and Economy.PriceService:EvaluateItem(itemLink, nil, evalQty, isBound)
     if not eval or not eval.itemID then
         return
+    end
+    if not linkItemID and eval.itemID then
+        ownedTotal = GetLiveOwnedQuantity(eval.itemID, itemLink)
+        if hasItemContext then
+            ownedTotal = math.max(ownedTotal, stackCount)
+        end
     end
 
     local okN, tipName = pcall(tip.GetName, tip)
     local safeTipName = okN and Economy:SafeString(tipName, nil) or nil
 
-    local ownedTotal = (Economy.InventoryService and Economy.InventoryService.GetOwnedQuantity)
-        and Economy.InventoryService:GetOwnedQuantity(eval.itemID)
-        or 0
     local shiftHeld = (type(IsShiftKeyDown) == "function" and IsShiftKeyDown()) and true or false
     local lines = BuildAppraisalLines(eval, ownedTotal, shiftHeld)
 
@@ -574,7 +633,13 @@ local function AppendOrRefreshTooltip(tip)
             if st.vendorRightFS then pcall(st.vendorRightFS.SetText, st.vendorRightFS, lines.vendorRight) end
             if st.auctionLeftFS then pcall(st.auctionLeftFS.SetText, st.auctionLeftFS, lines.auctionLeft) end
             if st.auctionRightFS then pcall(st.auctionRightFS.SetText, st.auctionRightFS, lines.auctionRight) end
-            if st.bestRightFS then pcall(st.bestRightFS.SetText, st.bestRightFS, lines.bestRight) end
+            if st.totalLeftFS then pcall(st.totalLeftFS.SetText, st.totalLeftFS, lines.totalLeft) end
+            if st.totalRightFS then
+                pcall(st.totalRightFS.SetText, st.totalRightFS, lines.totalRight)
+                if lines.totalColor and st.totalRightFS.SetTextColor then
+                    pcall(st.totalRightFS.SetTextColor, st.totalRightFS, lines.totalColor.r, lines.totalColor.g, lines.totalColor.b)
+                end
+            end
             if st.minBuyoutRightFS and lines.minBuyoutRight then
                 pcall(st.minBuyoutRightFS.SetText, st.minBuyoutRightFS, lines.minBuyoutRight)
             end
@@ -606,7 +671,7 @@ local function AppendOrRefreshTooltip(tip)
             end
         else
             if st.auctionRightFS then pcall(st.auctionRightFS.SetText, st.auctionRightFS, tipCfg.SeparatorHex .. tipCfg.SoulboundText .. "|r") end
-            if st.bestRightFS then pcall(st.bestRightFS.SetText, st.bestRightFS, tipCfg.SeparatorHex .. tipCfg.NoVendorText .. "|r") end
+            if st.totalRightFS then pcall(st.totalRightFS.SetText, st.totalRightFS, tipCfg.SeparatorHex .. tipCfg.NoVendorText .. "|r") end
             if st.minBuyoutRightFS then pcall(st.minBuyoutRightFS.SetText, st.minBuyoutRightFS, tipCfg.SeparatorHex .. tipCfg.NotApplicableText .. "|r") end
             if st.afterFeesRightFS then pcall(st.afterFeesRightFS.SetText, st.afterFeesRightFS, tipCfg.SeparatorHex .. tipCfg.NotApplicableText .. "|r") end
         end
@@ -637,7 +702,8 @@ local function AppendOrRefreshTooltip(tip)
         st.minBuyoutRightFS = nil
         st.afterFeesRightFS = nil
         st.latestScanRightFS = nil
-        st.bestRightFS = nil
+        st.totalLeftFS = nil
+        st.totalRightFS = nil
         st.writReqRightFS = nil
         st.writTurnInRightFS = nil
         st.writTotalRightFS = nil
@@ -661,11 +727,11 @@ local function AppendOrRefreshTooltip(tip)
         muted.r, muted.g, muted.b,
         primary.r, primary.g, primary.b
     )
-    local _, bRight = AppendDoubleLineStyled(
+    local bLeft, bRight = AppendDoubleLineStyled(
         tip, safeTipName,
-        tipCfg.BestOptionLabel, lines.bestRight,
+        lines.totalLeft, lines.totalRight,
         muted.r, muted.g, muted.b,
-        lines.bestColor.r, lines.bestColor.g, lines.bestColor.b
+        lines.totalColor.r, lines.totalColor.g, lines.totalColor.b
     )
 
     -- Section 2: WRIT TURN-IN (for recognized Craft/Trade Writs)
@@ -762,7 +828,8 @@ local function AppendOrRefreshTooltip(tip)
         st.minBuyoutRightFS = mRight
         st.afterFeesRightFS = fRight
         st.latestScanRightFS = sRight
-        st.bestRightFS = bRight
+        st.totalLeftFS = bLeft
+        st.totalRightFS = bRight
         st.writReqRightFS = wReqRight
         st.writTurnInRightFS = wTurnInRight
         st.writTotalRightFS = wTotalRight
@@ -778,6 +845,9 @@ local function AppendOrRefreshTooltip(tip)
 end
 
 local function ClearLineRefs(tst)
+    if Economy:IsSecret(tst) or not tst then
+        return
+    end
     tst.injected = false
     tst.itemID = nil
     tst.renderedShiftHeld = nil
@@ -789,13 +859,32 @@ local function ClearLineRefs(tst)
     tst.minBuyoutRightFS = nil
     tst.afterFeesRightFS = nil
     tst.latestScanRightFS = nil
-    tst.bestRightFS = nil
+    tst.totalLeftFS = nil
+    tst.totalRightFS = nil
     tst.writReqRightFS = nil
     tst.writTurnInRightFS = nil
     tst.writTotalRightFS = nil
     tst.writRepRightFS = nil
     tst.writMinAvgRightFS = nil
     tst.writStockRightFS = nil
+    -- WHY: Blizzard reuses pooled GameTooltipTextLeft1..N / TextRight1..N FontStrings across all tooltips
+    -- and Quest Log tooltips append lines via raw AddLine() after SetText() fires OnShow, so leaving
+    -- 5pt divider spacers (or 10pt section headers) un-restored caused quest objective lines to render in tiny 5pt font.
+    local resized = tst.resizedFontStrings
+    if not Economy:IsSecret(resized) and type(resized) == "table" then
+        local defaultFontObj = _G.GameTooltipText
+        local hasDefaultFontObj = (not Economy:IsSecret(defaultFontObj)) and (defaultFontObj ~= nil)
+        for i = 1, #resized do
+            local fs = resized[i]
+            if not Economy:IsSecret(fs) and fs and (type(fs) == "table" or type(fs) == "userdata") and not Economy:IsForbiddenFrame(fs) then
+                if hasDefaultFontObj and type(fs.SetFontObject) == "function" then
+                    pcall(fs.SetFontObject, fs, defaultFontObj)
+                end
+                StyleTooltipLineFont(fs, Config.Tooltip.BodyFontSize)
+            end
+        end
+    end
+    tst.resizedFontStrings = nil
     for i = 1, #DIVIDER_KEYS do
         local tex = tst[DIVIDER_KEYS[i]]
         if tex then

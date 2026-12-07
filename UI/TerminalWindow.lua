@@ -795,22 +795,64 @@ function TerminalWindow:BuildWindow()
     win:SetClampedToScreen(true)
     win:SetMovable(true)
     win:EnableMouse(true)
+    win:EnableKeyboard(false)
     uiKit:ApplyBackdrop(win, theme.BackdropColor, theme.BorderColor, uiCfg.BorderThickness)
     win:Hide()
     self.frame = win
 
-    if _G.UISpecialFrames then
-        local found = false
-        for _, name in ipairs(_G.UISpecialFrames) do
-            if name == uiCfg.WindowName then
-                found = true
-                break
+    -- WHY: Mutating Blizzard's global _G.UISpecialFrames taints CloseSpecialWindows() -> CloseAllWindows()
+    -- with [PGS_Economy] on ESC, causing ADDON_ACTION_BLOCKED in ActionBar.lua:210/213 UpdateShownButtons in combat.
+    -- Use out-of-combat keyboard handling on this unsecure PGS frame instead.
+    win:HookScript("OnShow", function(selfWin)
+        -- WHY: EnableKeyboard and SetPropagateKeyboardInput are combat-protected in WoW 16001;
+        -- guard with not InCombatLockdown() so keyboard capture never triggers ADDON_ACTION_BLOCKED.
+        if not (InCombatLockdown and InCombatLockdown()) then
+            selfWin:EnableKeyboard(true)
+            if selfWin.SetPropagateKeyboardInput then
+                pcall(selfWin.SetPropagateKeyboardInput, selfWin, true)
             end
         end
-        if not found then
-            table.insert(_G.UISpecialFrames, uiCfg.WindowName)
+    end)
+
+    win:HookScript("OnHide", function(selfWin)
+        -- WHY: EnableKeyboard is combat-protected in WoW 16001; guard with not InCombatLockdown()
+        -- and defer cleanup until PLAYER_REGEN_ENABLED if the frame hides during combat.
+        if not (InCombatLockdown and InCombatLockdown()) then
+            selfWin:EnableKeyboard(false)
+        else
+            Economy:RunOutOfCombat("disable_terminal_keyboard", function()
+                if selfWin and not SafeBool(selfWin:IsShown()) then
+                    selfWin:EnableKeyboard(false)
+                end
+            end)
         end
-    end
+    end)
+
+    win:SetScript("OnKeyDown", function(selfWin, key)
+        -- WHY: OnKeyDown key arguments can become Secret Values in WoW 16001; check Economy:IsSecret(key)
+        -- BEFORE comparing key == "ESCAPE" or branching to avoid Secret Value runtime errors.
+        if Economy:IsSecret(key) then
+            return
+        end
+        if key == "ESCAPE" then
+            -- WHY: SetPropagateKeyboardInput is combat-protected in WoW 16001; guard with not InCombatLockdown()
+            -- before consuming ESC so GameMenu does not open behind the window, while unsecure selfWin:Hide() stays safe.
+            if not (InCombatLockdown and InCombatLockdown()) then
+                if selfWin.SetPropagateKeyboardInput then
+                    pcall(selfWin.SetPropagateKeyboardInput, selfWin, false)
+                end
+            end
+            selfWin:Hide()
+        else
+            -- WHY: SetPropagateKeyboardInput is combat-protected in WoW 16001; guard with not InCombatLockdown()
+            -- while ensuring normal non-ESCAPE keybinds continue passing through uninterrupted.
+            if not (InCombatLockdown and InCombatLockdown()) then
+                if selfWin.SetPropagateKeyboardInput then
+                    pcall(selfWin.SetPropagateKeyboardInput, selfWin, true)
+                end
+            end
+        end
+    end)
 
     -- 1. Header Chrome
     local header = CreateFrame("Frame", nil, win)

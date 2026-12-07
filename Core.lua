@@ -30,8 +30,12 @@ if type(Config) ~= "table"
     or type(Config.Tooltip.CoinIconSize) ~= "number"
     or type(Config.Tooltip.CoinIconOffsetX) ~= "number"
     or type(Config.Tooltip.CoinIconOffsetY) ~= "number"
+    or type(Config.Colors) ~= "table"
+    or type(Config.Colors.GoldCoinText) ~= "table"
+    or type(Config.Colors.SilverCoinText) ~= "table"
+    or type(Config.Colors.CopperCoinText) ~= "table"
 then
-    error("[PGS_Economy] Missing required PGS_Economy.Config table or Tooltip.CoinIcons settings.", 2)
+    error("[PGS_Economy] Missing required PGS_Economy.Config table, Tooltip.CoinIcons, or Colors.*CoinText settings.", 2)
 end
 
 -- ============================================================================
@@ -146,22 +150,33 @@ function Economy:FormatMoney(copper, compactGold)
     if type(icons) ~= "table" then
         error("[PGS_Economy] Missing required Config.Tooltip.CoinIcons table.", 2)
     end
+    local colors = Config.Colors
+    if type(colors) ~= "table"
+        or type(colors.GoldCoinText) ~= "table"
+        or type(colors.SilverCoinText) ~= "table"
+        or type(colors.CopperCoinText) ~= "table"
+    then
+        error("[PGS_Economy] Missing required Config.Colors.*CoinText tables.", 2)
+    end
 
     -- WHY: Use Blizzard inline |T...|t coin textures directly instead of GetCoinTextureString, which is
-    -- unavailable as a global in WoW Forever 16001; omit |c...|r digit wrappers so neutral rows keep crisp
-    -- white digits with coin icons AND parent color spans (e.g. "Best Option: Auction (+33s 24c net)" or
-    -- "Cost / 100 Rep") are not prematurely reset by nested |r terminators.
+    -- unavailable as a global in WoW Forever 16001; color each denomination numeral via
+    -- Config.Colors.*CoinText (Gold #ffd700, Silver #c7c7cf, Copper #eda55f) to match PGS_Bags styling.
     local goldTag = BuildCoinTag(icons.Gold)
     local silverTag = BuildCoinTag(icons.Silver)
     local copperTag = BuildCoinTag(icons.Copper)
+    local gHex = self:ColorToHex(colors.GoldCoinText)
+    local sHex = self:ColorToHex(colors.SilverCoinText)
+    local cHex = self:ColorToHex(colors.CopperCoinText)
 
     if compactGold and absCopper >= cpg then
         local wholeGold = math.floor(absCopper / cpg)
         local remSilver = math.floor((absCopper % cpg) / cps)
+        local goldPart = gHex .. FormatWithCommas(wholeGold) .. "|r" .. goldTag
         if remSilver > 0 and wholeGold < 100 then
-            return FormatWithCommas(wholeGold) .. goldTag .. " " .. tostring(remSilver) .. silverTag
+            return goldPart .. " " .. sHex .. tostring(remSilver) .. "|r" .. silverTag
         end
-        return FormatWithCommas(wholeGold) .. goldTag
+        return goldPart
     end
 
     local g = math.floor(absCopper / cpg)
@@ -170,20 +185,21 @@ function Economy:FormatMoney(copper, compactGold)
 
     local parts = {}
     if g > 0 then
-        parts[#parts + 1] = FormatWithCommas(g) .. goldTag
+        parts[#parts + 1] = gHex .. FormatWithCommas(g) .. "|r" .. goldTag
     end
     if s > 0 or (g > 0 and c > 0) then
-        parts[#parts + 1] = tostring(s) .. silverTag
+        parts[#parts + 1] = sHex .. tostring(s) .. "|r" .. silverTag
     end
     if c > 0 or #parts == 0 then
-        parts[#parts + 1] = tostring(c) .. copperTag
+        parts[#parts + 1] = cHex .. tostring(c) .. "|r" .. copperTag
     end
     return table.concat(parts, " ")
 end
 
 function Economy:FormatSignedMoney(deltaCopper, compactGold)
+    -- WHY: Guard Secret Values via SafeNumber before rounding or sign checks in WoW 16001.
     local safeDelta = self:SafeNumber(deltaCopper, nil)
-    if safeDelta == nil then
+    if safeDelta == nil or safeDelta ~= safeDelta or math.abs(safeDelta) == math.huge then
         return "|cff888888--|r"
     end
     local rounded = math.floor(safeDelta + (safeDelta >= 0 and 0.5 or -0.5))
